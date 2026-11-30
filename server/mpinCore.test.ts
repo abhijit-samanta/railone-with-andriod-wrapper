@@ -491,3 +491,84 @@ test('importCloudMpins restores Firestore MPINs and bound user login claims with
   }
 });
 
+test('listUserAccounts and getMpinDetail expose complete user history by MPIN and unique userKey', () => {
+  const db = new MpinDatabase(':memory:');
+  try {
+    const batch = db.generateBatch(5);
+    const pin = batch.sampleMpins[0];
+
+    const login = db.verifyUserMpin({
+      mpin: pin,
+      userName: 'Suman Sen',
+      userMobile: '9830011223',
+      userKey: 'user_9830011223',
+      deviceId: 'RO-AND-SUMAN1',
+      deviceType: 'Android',
+      loginIp: '10.9.9.1',
+    });
+    assert.equal(login.ok, true);
+
+    db.ensureUserAccountInitialized({
+      userKey: 'user_9830011223',
+      userName: 'Suman Sen',
+      userMobile: '9830011223',
+      mpin: pin,
+    });
+
+    db.saveUserSnapshot({
+      userKey: 'user_9830011223',
+      userName: 'Suman Sen',
+      userMobile: '9830011223',
+      mpin: pin,
+      snapshot: {
+        profile: { name: 'Suman Sen', mobile: '9830011223', rWalletBalance: 4981 },
+        bookings: [
+          {
+            id: 'bk-99',
+            kind: 'unreserved',
+            title: 'Sealdah - Dum Dum',
+            fromCode: 'SDAH',
+            toCode: 'DDJ',
+            fare: 20,
+            status: 'Confirmed',
+            pnrOrUts: 'UTS991122',
+            bookingDateLabel: 'Today',
+          },
+        ],
+        walletTransactions: [
+          {
+            id: 'wt-99',
+            title: 'Unreserved · SDAH - DDJ',
+            amount: 20,
+            type: 'debit',
+            date: 'Today',
+            refId: 'TX991122',
+          },
+        ],
+        savedPassengers: [{ id: 'p1', name: 'Suman Sen' }],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+
+    const detail = db.getMpinDetail(pin);
+    assert.equal(detail.record?.mpin, pin);
+    assert.equal(detail.userAccount?.userKey, 'user_9830011223');
+    assert.equal(detail.userAccount?.mpin, pin);
+    assert.equal(detail.userAccount?.rWalletBalance, 4981);
+    assert.equal(detail.userAccount?.bookingsCount, 1);
+    assert.equal(detail.userAccount?.walletTransactionsCount, 1);
+    assert.equal(detail.userAccount?.recentBookings[0]?.pnrOrUts, 'UTS991122');
+
+    const byPin = db.getUserAccountByMpin(pin);
+    assert.equal(byPin?.userKey, 'user_9830011223');
+
+    const listed = db.listUserAccounts({ q: pin });
+    assert.equal(listed.total, 1);
+    assert.equal(listed.items[0].userKey, 'user_9830011223');
+    assert.equal(listed.items[0].bookingsCount, 1);
+  } finally {
+    db.close();
+  }
+});
+

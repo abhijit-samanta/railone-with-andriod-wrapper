@@ -103,6 +103,7 @@ import {
   detectClientDeviceType,
   getOrCreateClientDeviceId,
 } from './utils/deviceMetadata';
+import { isApkMode, isWebAdminMode } from './utils/runtimePlatform';
 
 function loadStored<T>(key: string, fallback: T): T {
   try {
@@ -117,7 +118,10 @@ function loadStored<T>(key: string, fallback: T): T {
 export default function App() {
   const [activeTab, setActiveTab] = useState<MainTab>('home');
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('home');
+  const apkMode = isApkMode();
   const [showAdminPanel, setShowAdminPanel] = useState<boolean>(() => {
+    if (isApkMode()) return false;
+    if (isWebAdminMode()) return true;
     try {
       const params = new URLSearchParams(window.location.search);
       return window.location.pathname === '/admin' || params.get('admin') === '1';
@@ -1022,6 +1026,7 @@ export default function App() {
           try {
             const res = await fetch(apiUrl('/api/user/snapshot'), {
               method: 'PUT',
+              keepalive: true,
               headers: {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${userToken}`,
@@ -1046,7 +1051,7 @@ export default function App() {
           }
         })();
       }
-    }, 350);
+    }, 80);
 
     return () => window.clearTimeout(timer);
   }, [
@@ -1063,7 +1068,7 @@ export default function App() {
     feedbacks,
   ]);
 
-  if (showAdminPanel) {
+  if (!apkMode && showAdminPanel) {
     return (
       <AdminPanelView
         onBackToApp={() => {
@@ -1098,7 +1103,20 @@ export default function App() {
         onUseExistingMpin={() => {
           setReturningMpinMode(true);
         }}
-        onOpenAdminPanel={() => setShowAdminPanel(true)}
+        onOpenAdminPanel={
+          apkMode
+            ? undefined
+            : () => {
+                setShowAdminPanel(true);
+                try {
+                  if (window.location.pathname !== '/admin') {
+                    window.history.replaceState({}, '', '/admin');
+                  }
+                } catch {
+                  // ignore history errors
+                }
+              }
+        }
         onSubmitMpin={async (enteredMpin) => {
           const cleanMpin = enteredMpin.trim();
           const localCheck = submitMpinLogin({
@@ -1190,9 +1208,15 @@ export default function App() {
                 serverSnapshot?: Partial<UserDataSnapshot> | null;
               };
               if (!res.ok || !data.ok) {
+                const rawErr = data.error || 'Invalid or unauthorized MPIN.';
+                const cloudHint =
+                  !firebaseUser?.emailVerified &&
+                  rawErr.toLowerCase().includes('invalid or unregistered mpin')
+                    ? ' If this MPIN was created on the Firebase Web Admin Panel, tap "Connect Firebase" above first.'
+                    : '';
                 return {
                   ok: false,
-                  error: data.error || 'Invalid or unauthorized MPIN.',
+                  error: `${rawErr}${cloudHint}`,
                 };
               }
               verifiedUserToken = data.userToken ?? null;
@@ -1207,7 +1231,9 @@ export default function App() {
             } catch {
               return {
                 ok: false,
-                error: 'Unable to verify MPIN with server. Please try again.',
+                error: !firebaseUser?.emailVerified
+                  ? 'Unable to reach server. Tap "Connect Firebase" above to verify Admin-issued MPINs directly via Firebase.'
+                  : 'Unable to verify MPIN with server. Please try again.',
               };
             }
           }
@@ -1663,7 +1689,20 @@ export default function App() {
               onChangeLanguage={setLanguage}
               onNavigate={handleNavigateScreen}
               onOpenAuthModal={() => setShowAuthModal(true)}
-              onOpenAdminPanel={() => setShowAdminPanel(true)}
+              onOpenAdminPanel={
+                apkMode
+                  ? undefined
+                  : () => {
+                      setShowAdminPanel(true);
+                      try {
+                        if (window.location.pathname !== '/admin') {
+                          window.history.replaceState({}, '', '/admin');
+                        }
+                      } catch {
+                        // ignore history errors
+                      }
+                    }
+              }
               onLogout={() => {
                 setShowNotifications(false);
                 setShowQuickTopup(false);

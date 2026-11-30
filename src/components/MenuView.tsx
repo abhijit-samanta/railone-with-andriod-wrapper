@@ -182,6 +182,7 @@ export function MenuView({
 }: MenuViewProps) {
   const [connectingFirebase, setConnectingFirebase] = useState(false);
   const [firebaseError, setFirebaseError] = useState<string | null>(null);
+  const [showAboutPage, setShowAboutPage] = useState(false);
 
   const handleConnectClick = async () => {
     if (!onConnectFirebase || connectingFirebase) return;
@@ -352,6 +353,114 @@ export function MenuView({
     { kind: 'share', label: 'Share' },
   ];
 
+  if (showAboutPage) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="About This App – Disclaimer"
+        className="fixed inset-0 z-50 bg-[#F4F8FD] overflow-y-auto"
+      >
+        <div className="sticky top-0 z-10 bg-[#0B63E5] text-white shadow-xs">
+          <div className="max-w-3xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setShowAboutPage(false)}
+              className="px-3 py-1.5 rounded-xl bg-white/15 text-xs font-semibold hover:bg-white/25 transition-colors cursor-pointer"
+            >
+              ← Back
+            </button>
+            <span className="font-display text-base font-bold">About</span>
+            {onClose ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAboutPage(false);
+                  onClose();
+                }}
+                className="px-3 py-1.5 rounded-xl bg-white/15 text-xs font-semibold hover:bg-white/25 transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+            ) : (
+              <span className="w-12" aria-hidden="true" />
+            )}
+          </div>
+        </div>
+
+        <div className="max-w-3xl mx-auto px-4 sm:px-6 py-4 sm:py-5 pb-8">
+          <div className="rounded-3xl border border-slate-200 bg-white shadow-xs p-5 sm:p-6 space-y-4 text-slate-700 leading-relaxed">
+            <div className="border-b border-slate-100 pb-3">
+              <h1 className="font-display text-xl sm:text-2xl font-bold text-[#0E1E5B]">
+                About This App – Disclaimer
+              </h1>
+            </div>
+
+            <section className="space-y-1.5">
+              <h2 className="font-display text-[15px] sm:text-base font-bold text-slate-900">
+                Purpose of the Application
+              </h2>
+              <p className="text-[13.5px] sm:text-sm text-slate-700">
+                This application is developed strictly for entertainment, educational, and personal
+                use only. It is intended for fun and unofficial purposes and must not be used for
+                any official, legal, commercial, governmental, or professional activities.
+              </p>
+            </section>
+
+            <section className="space-y-2">
+              <h2 className="font-display text-[15px] sm:text-base font-bold text-slate-900">
+                Important Disclaimer
+              </h2>
+              <ol className="space-y-1.5 text-[13.5px] sm:text-sm text-slate-700">
+                <li>
+                  1. This application is designed solely for unofficial and entertainment purposes.
+                </li>
+                <li>
+                  2. Strictly prohibited: Using this application for any official purpose, including
+                  submitting its outputs as genuine or legally valid documents, records,
+                  information, or proof.
+                </li>
+                <li>
+                  3. The developer and its associated company shall not be held responsible for any
+                  misuse, unauthorized use, loss, damage, legal consequences, or other issues
+                  arising from the use of this application.
+                </li>
+                <li>
+                  4. Users are solely responsible for how they access and use this application and
+                  its generated content.
+                </li>
+                <li>
+                  5. Any information, results, or outputs provided by this application should not be
+                  considered authentic, verified, or officially recognized.
+                </li>
+              </ol>
+            </section>
+
+            <section className="space-y-1.5">
+              <h2 className="font-display text-[15px] sm:text-base font-bold text-slate-900">
+                User Agreement
+              </h2>
+              <p className="text-[13.5px] sm:text-sm text-slate-700">
+                By accessing or using this application, you acknowledge that you understand and
+                agree to these terms and conditions.
+              </p>
+            </section>
+
+            <div className="rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-[13.5px] sm:text-sm text-amber-950">
+              <strong className="font-semibold">Please Note:</strong> This application is strictly
+              intended for unofficial and entertainment purposes only. Any official use is strictly
+              prohibited.
+            </div>
+
+            <p className="pt-2 border-t border-slate-100 text-center text-xs font-medium text-slate-500">
+              © 2026 All Rights Reserved.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       role="dialog"
@@ -394,15 +503,27 @@ export function MenuView({
         {/* Menu List (text items are hover-only with click events disabled) */}
         <div className="flex-1 overflow-y-auto px-5 pt-6 pb-3 flex flex-col">
           <div className="space-y-3">
-            {menuItems.map((item) => (
-              <div
-                key={item.label}
-                className="w-full flex items-center gap-4 text-left text-[15.5px] font-normal text-[#1E293B] hover:text-[#0066FF] hover:bg-[#F5F7FF] rounded-xl px-2.5 -mx-2.5 py-1.5 transition-colors cursor-default select-none"
-              >
-                <DrawerRowIcon kind={item.kind} />
-                <span>{item.label}</span>
-              </div>
-            ))}
+            {menuItems.map((item) =>
+              item.kind === 'about' ? (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => setShowAboutPage(true)}
+                  className="w-full flex items-center gap-4 text-left text-[15.5px] font-normal text-[#1E293B] hover:text-[#0066FF] hover:bg-[#F5F7FF] rounded-xl px-2.5 -mx-2.5 py-1.5 transition-colors cursor-pointer select-none"
+                >
+                  <DrawerRowIcon kind={item.kind} />
+                  <span>{item.label}</span>
+                </button>
+              ) : (
+                <div
+                  key={item.label}
+                  className="w-full flex items-center gap-4 text-left text-[15.5px] font-normal text-[#1E293B] hover:text-[#0066FF] hover:bg-[#F5F7FF] rounded-xl px-2.5 -mx-2.5 py-1.5 transition-colors cursor-default select-none"
+                >
+                  <DrawerRowIcon kind={item.kind} />
+                  <span>{item.label}</span>
+                </div>
+              )
+            )}
           </div>
 
           <div className="border-t border-slate-200 my-5" />
@@ -474,7 +595,7 @@ export function MenuView({
               className="w-full flex items-center gap-4 text-left text-[15.5px] font-medium text-[#0B63E5] hover:bg-[#F5F7FF] rounded-xl px-2.5 -mx-2.5 py-2 mb-1 transition-colors cursor-pointer select-none"
             >
               <DrawerRowIcon kind="services" />
-              <span>Admin Panel</span>
+              <span>Web Admin Panel</span>
             </button>
           )}
 

@@ -34,7 +34,9 @@ import type {
   AdminMpinRecord,
   AdminMpinStatus,
   AdminStats,
+  AdminUserHistorySummary,
 } from '../components/AdminPanelView';
+import { mapFirestoreAccountToAdminUserSummary } from '../utils/firebaseAdminHelpers';
 
 const ADMIN_BOOTSTRAP_EMAIL = 'indsamantaabhijit3691@gmail.com';
 const UPPER_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -479,6 +481,25 @@ export async function verifyAndClaimMpinInFirestore(params: {
       return { ok: false, error: 'This MPIN is already registered to another user.' };
     }
 
+    if (
+      Boolean(codeData.deviceLocked) &&
+      typeof codeData.deviceId === 'string' &&
+      codeData.deviceId.length > 0 &&
+      codeData.deviceId !== deviceId
+    ) {
+      await recordFailedLoginLog(
+        user,
+        cleanMpin,
+        `Device lock mismatch (expected ${codeData.deviceId}, got ${deviceId})`,
+        deviceId,
+        deviceType
+      );
+      return {
+        ok: false,
+        error: 'This MPIN is locked to another registered device. Contact Admin to reset device lock.',
+      };
+    }
+
     let claimSnap;
     try {
       claimSnap = await getDoc(claimRef);
@@ -613,18 +634,11 @@ export function getFirebaseConsoleDatabaseUrl(): string {
   return `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data`;
 }
 
-export interface FirestoreAdminUserSummary {
+export type FirestoreAdminUserSummary = AdminUserHistorySummary & {
   uid: string;
   email: string;
   displayName: string;
-  accountKey: string;
-  mpin: string;
-  userName: string;
-  userMobile: string;
-  rWalletBalance: number;
-  bookingsCount: number;
-  updatedAt: string;
-}
+};
 
 export async function adminFetchUsersFromFirestore(): Promise<FirestoreAdminUserSummary[]> {
   let usersSnap;
@@ -649,36 +663,37 @@ export async function adminFetchUsersFromFirestore(): Promise<FirestoreAdminUser
     }
 
     if (accSnap.docs.length === 0) {
-      summaries.push({
-        uid,
-        email,
-        displayName,
-        accountKey: String(u.activeAccountKey || ''),
-        mpin: '',
-        userName: displayName,
-        userMobile: '',
-        rWalletBalance: 0,
-        bookingsCount: 0,
-        updatedAt: timestampToIso(u.updatedAt),
-      });
+      summaries.push(
+        mapFirestoreAccountToAdminUserSummary({
+          uid,
+          email,
+          displayName,
+          accountKey: String(u.activeAccountKey || uid),
+          mpin: '',
+          updatedAt: timestampToIso(u.updatedAt),
+        })
+      );
       continue;
     }
 
     for (const accDoc of accSnap.docs) {
       const a = accDoc.data();
-      const profile = (a.profile ?? {}) as Record<string, unknown>;
-      summaries.push({
-        uid,
-        email,
-        displayName,
-        accountKey: String(a.accountKey || accDoc.id),
-        mpin: typeof a.mpin === 'string' ? a.mpin : '',
-        userName: String(profile.name || displayName),
-        userMobile: String(profile.mobile || ''),
-        rWalletBalance: Number(profile.rWalletBalance || 0),
-        bookingsCount: Array.isArray(a.bookings) ? a.bookings.length : 0,
-        updatedAt: timestampToIso(a.updatedAt) || timestampToIso(u.updatedAt),
-      });
+      summaries.push(
+        mapFirestoreAccountToAdminUserSummary({
+          uid,
+          email,
+          displayName,
+          accountKey: String(a.accountKey || accDoc.id),
+          mpin: typeof a.mpin === 'string' ? a.mpin : '',
+          profile: (a.profile ?? {}) as Record<string, unknown>,
+          bookings: Array.isArray(a.bookings) ? a.bookings : [],
+          savedPassengers: Array.isArray(a.savedPassengers) ? a.savedPassengers : [],
+          walletTransactions: Array.isArray(a.walletTransactions) ? a.walletTransactions : [],
+          complaints: Array.isArray(a.complaints) ? a.complaints : [],
+          feedbacks: Array.isArray(a.feedbacks) ? a.feedbacks : [],
+          updatedAt: timestampToIso(a.updatedAt) || timestampToIso(u.updatedAt),
+        })
+      );
     }
   }
 
@@ -848,7 +863,8 @@ export async function adminFetchDashboardFromFirestore(): Promise<AdminDashboard
 
 export async function adminGenerateMpinsInFirestore(
   count: number,
-  expiryDays: number | null
+  expiryDays: number | null,
+  onProgress?: (committed: number, total: number) => void
 ): Promise<{
   batchId: string;
   generatedCount: number;
@@ -856,7 +872,7 @@ export async function adminGenerateMpinsInFirestore(
   sampleMpins: string[];
 }> {
   const startedAt = performance.now();
-  const safeCount = Math.max(1, Math.min(5000, Math.floor(count)));
+  const safeCount = Math.max(1, Math.min(100_000, Math.floor(count)));
 
   let configSnap;
   try {
@@ -898,6 +914,8 @@ export async function adminGenerateMpinsInFirestore(
   }
 
   const CHUNK = 400;
+  let committedCount = 0;
+  let lastCommittedSerial = maxSerial - newCodes.length;
   try {
     for (let i = 0; i < newCodes.length; i += CHUNK) {
       const slice = newCodes.slice(i, i + CHUNK);
@@ -930,10 +948,32 @@ export async function adminGenerateMpinsInFirestore(
         });
       }
       await batch.commit();
+      committedCount += slice.length;
+      lastCommittedSerial = slice[slice.length - 1]?.serialNumber ?? lastCommittedSerial;
+      onProgress?.(committedCount, newCodes.length);
     }
   } catch (err) {
+    if (committedCount > 0) {
+      try {
+        await setDoc(doc(db, 'adminConfig', 'global'), {
+          enforceDeviceLock: enforceLock,
+          lastBatchId: batchId,
+          lastSerialNumber: lastCommittedSerial,
+          lastGeneratedAt: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // best-effort sequence update after partial commit
+      }
+    }
     const quota = formatFirestoreQuotaMessage(err);
-    if (quota) throw new Error(quota);
+    if (quota) {
+      throw new Error(
+        committedCount > 0
+          ? `${committedCount.toLocaleString('en-IN')} MPINs saved to Firestore before quota limit: ${quota}`
+          : quota
+      );
+    }
     handleFirestoreError(err, OperationType.WRITE, 'mpinCodes');
   }
 

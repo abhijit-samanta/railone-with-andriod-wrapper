@@ -50,6 +50,15 @@ import {
   getFirebaseConsoleDatabaseUrl,
   type FirestoreAdminUserSummary,
 } from '../lib/railFirestore';
+import {
+  FIREBASE_HOSTING_ALT_ORIGIN,
+  FIREBASE_WEB_ADMIN_URL,
+  isWebAdminMode,
+} from '../utils/runtimePlatform';
+import {
+  findMatchingUserSummaryForMpin,
+  resolveAdminAuthGateLayout,
+} from '../utils/firebaseAdminHelpers';
 
 export type AdminMpinStatus = 'Active' | 'Used' | 'Blocked' | 'Expired';
 
@@ -98,7 +107,46 @@ export interface AdminStats {
   lastGeneratedAt: string | null;
 }
 
-type AdminTabId = 'overview' | 'serial' | 'registry' | 'logs' | 'firebase' | 'security';
+export interface AdminUserHistorySummary {
+  userKey: string;
+  userName: string;
+  userMobile: string;
+  mpin: string | null;
+  rWalletBalance: number;
+  bookingsCount: number;
+  walletTransactionsCount: number;
+  passengersCount: number;
+  complaintsCount: number;
+  feedbacksCount: number;
+  recentBookings: Array<{
+    id: string;
+    kind: string;
+    title: string;
+    fromCode: string;
+    toCode: string;
+    fare: number;
+    status: string;
+    pnrOrUts: string;
+    dateLabel: string;
+  }>;
+  recentWalletTransactions: Array<{
+    id: string;
+    title: string;
+    amount: number;
+    type: string;
+    date: string;
+    refId: string;
+  }>;
+  recentComplaints: Array<{
+    id: string;
+    category: string;
+    status: string;
+    createdAt: string;
+  }>;
+  updatedAt: string;
+}
+
+type AdminTabId = 'overview' | 'serial' | 'registry' | 'users' | 'logs' | 'firebase' | 'security';
 type AdminAuthMode = 'setup-required' | 'claimed' | 'env';
 
 interface AdminPanelViewProps {
@@ -175,10 +223,14 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   const [panelError, setPanelError] = useState<string | null>(null);
   const [panelNotice, setPanelNotice] = useState<string | null>(null);
 
-  // Batch Generation State
-  const [batchCount, setBatchCount] = useState<number>(100);
+  // Batch Generation State (minimum 1 Lakh default for A-Z, a-z, 0-9 combinations)
+  const [batchCount, setBatchCount] = useState<number>(100000);
   const [expiryDays, setExpiryDays] = useState<string>('');
   const [generating, setGenerating] = useState(false);
+  const [generationProgress, setGenerationProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [lastBatchResult, setLastBatchResult] = useState<{
     batchId: string;
     generatedCount: number;
@@ -219,7 +271,16 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   const [selectedDetail, setSelectedDetail] = useState<{
     record: AdminMpinRecord;
     logs: AdminAuditLog[];
+    userAccount?: AdminUserHistorySummary | null;
   } | null>(null);
+
+  // Users & History Tab State
+  const [userAccounts, setUserAccounts] = useState<AdminUserHistorySummary[]>([]);
+  const [userAccountsTotal, setUserAccountsTotal] = useState(0);
+  const [userAccountsPage, setUserAccountsPage] = useState(1);
+  const [userAccountsTotalPages, setUserAccountsTotalPages] = useState(1);
+  const [userQuery, setUserQuery] = useState('');
+  const [loadingUsers, setLoadingUsers] = useState(false);
 
   // Audit Logs State
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
@@ -251,6 +312,8 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   const [cloudItemsCache, setCloudItemsCache] = useState<AdminMpinRecord[]>([]);
   const [cloudLogsCache, setCloudLogsCache] = useState<AdminAuditLog[]>([]);
   const [loadingCloudAccount, setLoadingCloudAccount] = useState(false);
+  const [showServerPinInCloud, setShowServerPinInCloud] = useState(false);
+  const explicitlyLockedRef = useRef(false);
   const autoSyncedUidRef = useRef<string | null>(null);
 
   const isFirebaseCloudOnly =
@@ -278,6 +341,19 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
       unsubAuth();
     };
   }, []);
+
+  useEffect(() => {
+    if (
+      !adminToken &&
+      !firebaseCloudUnlocked &&
+      !explicitlyLockedRef.current &&
+      (serverReachable === false || isWebAdminMode()) &&
+      firebaseUser?.emailVerified &&
+      isFirebaseAdmin
+    ) {
+      setFirebaseCloudUnlocked(true);
+    }
+  }, [adminToken, firebaseCloudUnlocked, serverReachable, firebaseUser, isFirebaseAdmin]);
 
   const checkAuthStatus = useCallback(async () => {
     setAuthChecking(true);
@@ -749,11 +825,81 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     }
   }, [activeTab, highlightedSerial, serialItems]);
 
+  const loadUserAccounts = useCallback(
+    async (targetPage = 1) => {
+      if (!adminToken) {
+        if (isFirebaseCloudOnly) {
+          setLoadingUsers(true);
+          try {
+            const payload =
+              cloudUsers.length > 0 ? { users: cloudUsers } : await loadFirebaseAccountData(true);
+            const allUsers = payload?.users ?? cloudUsers;
+            const q = userQuery.trim().toLowerCase();
+            const filtered = allUsers.filter((u) => {
+              if (!q) return true;
+              const hay = [u.userKey, u.userName, u.userMobile, u.mpin || '', u.email]
+                .join(' ')
+                .toLowerCase();
+              return hay.includes(q);
+            });
+            const pageSize = 50;
+            const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+            const safePage = Math.min(totalPages, Math.max(1, targetPage));
+            const start = (safePage - 1) * pageSize;
+            setUserAccounts(filtered.slice(start, start + pageSize));
+            setUserAccountsTotal(filtered.length);
+            setUserAccountsPage(safePage);
+            setUserAccountsTotalPages(totalPages);
+          } finally {
+            setLoadingUsers(false);
+          }
+        }
+        return;
+      }
+      setLoadingUsers(true);
+      try {
+        const qs = new URLSearchParams({
+          page: String(targetPage),
+          limit: '50',
+        });
+        if (userQuery.trim()) qs.set('q', userQuery.trim());
+        const res = await adminFetch(`/api/admin/users?${qs.toString()}`);
+        const data = (await res.json()) as {
+          ok?: boolean;
+          items?: AdminUserHistorySummary[];
+          total?: number;
+          page?: number;
+          totalPages?: number;
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          setPanelError(data.error || 'Unable to load user account histories.');
+          return;
+        }
+        setUserAccounts(data.items ?? []);
+        setUserAccountsTotal(data.total ?? 0);
+        setUserAccountsPage(data.page ?? targetPage);
+        setUserAccountsTotalPages(data.totalPages ?? 1);
+      } catch {
+        setPanelError('Unable to load user account histories.');
+      } finally {
+        setLoadingUsers(false);
+      }
+    },
+    [adminToken, isFirebaseCloudOnly, cloudUsers, loadFirebaseAccountData, adminFetch, userQuery]
+  );
+
   useEffect(() => {
     if (isUnlocked && activeTab === 'logs') {
       void loadAuditLogs(1);
     }
   }, [isUnlocked, activeTab, loadAuditLogs]);
+
+  useEffect(() => {
+    if (isUnlocked && activeTab === 'users') {
+      void loadUserAccounts(1);
+    }
+  }, [isUnlocked, activeTab, loadUserAccounts]);
 
   useEffect(() => {
     if (isUnlocked && activeTab === 'firebase' && firebaseUser?.emailVerified && isFirebaseAdmin) {
@@ -906,6 +1052,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         if (unlockCloudMode) setAuthError(msg);
       } else {
         if (unlockCloudMode) {
+          explicitlyLockedRef.current = false;
           setFirebaseCloudUnlocked(true);
         }
         setFirebaseLastSyncNote('Firebase Firestore connected — syncing MPINs & user claims...');
@@ -945,12 +1092,15 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     setPanelError(null);
     setPanelNotice(null);
     setGenerating(true);
+    setGenerationProgress(null);
     try {
       if (isFirebaseCloudOnly) {
-        const cloudCount = Math.min(5000, Math.max(1, batchCount));
+        const cloudCount = Math.min(100000, Math.max(1, batchCount));
+        setGenerationProgress({ done: 0, total: cloudCount });
         const res = await adminGenerateMpinsInFirestore(
           cloudCount,
-          expiryDays ? Number(expiryDays) : null
+          expiryDays ? Number(expiryDays) : null,
+          (done, total) => setGenerationProgress({ done, total })
         );
         setLastBatchResult(res);
         await loadFirebaseAccountData(true);
@@ -959,7 +1109,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
           await loadSerialList(1, serialLimit, serialStatusFilter);
         }
         setPanelNotice(
-          `Generated ${formatIndianNumber(res.generatedCount)} unique MPINs directly in Firebase Firestore (${res.durationMs}ms)${batchCount > 5000 ? ' (Firestore batch limit: 5,000 per click)' : ''}.`
+          `Generated ${formatIndianNumber(res.generatedCount)} unique MPINs directly in shared Firebase Firestore (${res.durationMs}ms).`
         );
         return;
       }
@@ -1028,6 +1178,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
       setPanelError(err instanceof Error ? err.message : 'Failed to generate MPINs.');
     } finally {
       setGenerating(false);
+      setGenerationProgress(null);
     }
   };
 
@@ -1134,9 +1285,11 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         const updatedRecord =
           refreshed?.dashboard.items.find((item) => item.mpin === mpin) ?? null;
         if (selectedDetail && updatedRecord && selectedDetail.record.mpin === mpin) {
+          const usersList = refreshed?.users ?? cloudUsers;
           setSelectedDetail({
             record: updatedRecord,
             logs: (refreshed?.dashboard.logs ?? []).filter((l) => l.mpin === mpin),
+            userAccount: findMatchingUserSummaryForMpin(mpin, updatedRecord, usersList),
           });
         }
         await loadRegistry(registryPage);
@@ -1190,6 +1343,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         setSelectedDetail({
           record: found,
           logs: cloudLogsCache.filter((l) => l.mpin === mpin),
+          userAccount: findMatchingUserSummaryForMpin(mpin, found, cloudUsers),
         });
       } else {
         setPanelError('MPIN not found in Firestore cache. Click Refresh.');
@@ -1202,12 +1356,14 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         ok?: boolean;
         record?: AdminMpinRecord;
         logs?: AdminAuditLog[];
+        userAccount?: AdminUserHistorySummary | null;
         error?: string;
       };
       if (res.ok && data.ok && data.record) {
         setSelectedDetail({
           record: data.record,
           logs: data.logs ?? [],
+          userAccount: data.userAccount ?? null,
         });
       } else {
         setPanelError(data.error || 'Unable to load MPIN details.');
@@ -1354,12 +1510,19 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   // Admin PIN Authentication Gate (with Firebase Cloud Direct Unlock fallback)
   // =========================================================================
   if (!isUnlocked) {
+    const authGateLayout = resolveAdminAuthGateLayout({
+      serverReachable,
+      isWebAdminBuild: isWebAdminMode(),
+    });
+    const showServerPinForm =
+      authGateLayout.showServerPinByDefault || showServerPinInCloud;
+
     return (
       <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
         <header className="bg-white border-b border-slate-200 px-6 py-4">
           <div className="max-w-5xl mx-auto flex items-center justify-between gap-8">
             <span className="font-display text-lg font-bold tracking-tight text-[#0E1E5B] whitespace-nowrap shrink-0">
-              RailOne Admin Console
+              RailOne Web Admin
             </span>
             <button
               type="button"
@@ -1376,127 +1539,168 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
           <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 space-y-6 shadow-xs">
             <div className="flex items-start gap-3.5">
               <div className="h-11 w-11 rounded-xl bg-[#EAF4FF] text-[#0066FF] flex items-center justify-center shrink-0">
-                <Shield className="h-5 w-5" />
+                {authGateLayout.primaryMode === 'firebase-cloud' ? (
+                  <Cloud className="h-5 w-5" />
+                ) : (
+                  <Shield className="h-5 w-5" />
+                )}
               </div>
               <div>
                 <h1 className="font-display text-xl font-bold text-slate-900">
-                  {authMode === 'setup-required' ? 'Set First-Run Admin PIN' : 'Admin Panel Login'}
+                  {authGateLayout.primaryMode === 'firebase-cloud'
+                    ? 'Firebase Cloud Web Admin'
+                    : authMode === 'setup-required'
+                      ? 'Set First-Run Admin PIN'
+                      : 'Admin Panel Login'}
                 </h1>
                 <p className="text-xs text-slate-500 mt-1">
-                  {authMode === 'setup-required'
-                    ? 'Create a 6-character Admin PIN (digits, uppercase & lowercase letters) to lock and manage RailOne MPINs.'
-                    : 'Enter your 6-character Admin PIN to access MPIN generation, serial registry, and security controls.'}
+                  {authGateLayout.primaryMode === 'firebase-cloud'
+                    ? 'Hosted on Firebase — sign in with your authorized Admin Google account to manage MPINs and user history shared with the RailOne APK.'
+                    : authMode === 'setup-required'
+                      ? 'Create a 6-character Admin PIN (digits, uppercase & lowercase letters) to lock and manage RailOne MPINs.'
+                      : 'Enter your 6-character Admin PIN to access MPIN generation, serial registry, and security controls.'}
                 </p>
               </div>
             </div>
 
-            {authChecking ? (
-              <div className="py-6 text-center text-xs text-slate-500">
-                Checking Admin PIN status...
+            {authGateLayout.primaryMode === 'firebase-cloud' && (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-[#D4E6FA] bg-[#F4F9FF] px-3.5 py-2.5 text-[11px] text-slate-600 space-y-1">
+                  <p className="font-semibold text-[#0E1E5B]">Shared Firebase Backend</p>
+                  <p className="font-mono-num break-all">Project: {firebaseConfig.projectId}</p>
+                  <p className="font-mono-num break-all">DB: {firebaseConfig.firestoreDatabaseId}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleConnectFirebase(true)}
+                  disabled={connectingFirebase}
+                  className="w-full min-h-[46px] rounded-xl bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Cloud className="h-4 w-4" />
+                  {connectingFirebase
+                    ? 'Connecting Firebase Admin...'
+                    : firebaseUser?.emailVerified && isFirebaseAdmin
+                      ? `Open Cloud Admin (${firebaseUser.email})`
+                      : 'Sign in with Firebase Admin Account'}
+                </button>
               </div>
-            ) : authMode === 'setup-required' ? (
-              <form onSubmit={handleAdminSetupSubmit} className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="admin-setup-pin"
-                    className="block text-xs font-semibold text-slate-700 mb-1.5"
-                  >
-                    New 6-Character Admin PIN
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="admin-setup-pin"
-                      type={showAuthPin ? 'text' : 'password'}
-                      maxLength={6}
-                      value={adminPinInput}
-                      onChange={(e) => setAdminPinInput(e.target.value.replace(/[^A-Za-z0-9]/g, ''))}
-                      placeholder="e.g. Ad9Km2"
-                      autoComplete="new-password"
-                      autoFocus
-                      className="w-full min-h-[46px] rounded-xl border border-slate-300 pl-3.5 pr-10 font-mono-num text-base font-bold tracking-widest text-[#0E1E5B] focus:outline-none focus:border-[#0066FF]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowAuthPin((v) => !v)}
-                      aria-label={showAuthPin ? 'Hide Admin PIN' : 'Show Admin PIN'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700"
-                    >
-                      {showAuthPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    </button>
+            )}
+
+            {showServerPinForm && (
+              <>
+                {authChecking ? (
+                  <div className="py-6 text-center text-xs text-slate-500">
+                    Checking Admin PIN status...
                   </div>
-                </div>
+                ) : authMode === 'setup-required' ? (
+                  <form onSubmit={handleAdminSetupSubmit} className="space-y-4">
+                    <div>
+                      <label
+                        htmlFor="admin-setup-pin"
+                        className="block text-xs font-semibold text-slate-700 mb-1.5"
+                      >
+                        New 6-Character Admin PIN
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="admin-setup-pin"
+                          type={showAuthPin ? 'text' : 'password'}
+                          maxLength={6}
+                          value={adminPinInput}
+                          onChange={(e) =>
+                            setAdminPinInput(e.target.value.replace(/[^A-Za-z0-9]/g, ''))
+                          }
+                          placeholder="e.g. Ad9Km2"
+                          autoComplete="new-password"
+                          autoFocus
+                          className="w-full min-h-[46px] rounded-xl border border-slate-300 pl-3.5 pr-10 font-mono-num text-base font-bold tracking-widest text-[#0E1E5B] focus:outline-none focus:border-[#0066FF]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowAuthPin((v) => !v)}
+                          aria-label={showAuthPin ? 'Hide Admin PIN' : 'Show Admin PIN'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700"
+                        >
+                          {showAuthPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
 
-                <div>
-                  <label
-                    htmlFor="admin-confirm-pin"
-                    className="block text-xs font-semibold text-slate-700 mb-1.5"
-                  >
-                    Confirm 6-Character Admin PIN
-                  </label>
-                  <input
-                    id="admin-confirm-pin"
-                    type={showAuthPin ? 'text' : 'password'}
-                    maxLength={6}
-                    value={adminConfirmInput}
-                    onChange={(e) =>
-                      setAdminConfirmInput(e.target.value.replace(/[^A-Za-z0-9]/g, ''))
-                    }
-                    placeholder="Re-enter Admin PIN"
-                    autoComplete="new-password"
-                    className="w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono-num text-base font-bold tracking-widest text-[#0E1E5B] focus:outline-none focus:border-[#0066FF]"
-                  />
-                </div>
+                    <div>
+                      <label
+                        htmlFor="admin-confirm-pin"
+                        className="block text-xs font-semibold text-slate-700 mb-1.5"
+                      >
+                        Confirm 6-Character Admin PIN
+                      </label>
+                      <input
+                        id="admin-confirm-pin"
+                        type={showAuthPin ? 'text' : 'password'}
+                        maxLength={6}
+                        value={adminConfirmInput}
+                        onChange={(e) =>
+                          setAdminConfirmInput(e.target.value.replace(/[^A-Za-z0-9]/g, ''))
+                        }
+                        placeholder="Re-enter Admin PIN"
+                        autoComplete="new-password"
+                        className="w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 font-mono-num text-base font-bold tracking-widest text-[#0E1E5B] focus:outline-none focus:border-[#0066FF]"
+                      />
+                    </div>
 
-                <button
-                  type="submit"
-                  disabled={submittingAuth}
-                  className="w-full min-h-[46px] rounded-xl bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                >
-                  <KeyRound className="h-4 w-4" />
-                  {submittingAuth ? 'Saving Admin PIN...' : 'Set Admin PIN & Unlock'}
-                </button>
-              </form>
-            ) : (
-              <form onSubmit={handleAdminLoginSubmit} className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="admin-login-pin"
-                    className="block text-xs font-semibold text-slate-700 mb-1.5"
-                  >
-                    Admin PIN
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="admin-login-pin"
-                      type={showAuthPin ? 'text' : 'password'}
-                      maxLength={6}
-                      value={adminPinInput}
-                      onChange={(e) => setAdminPinInput(e.target.value.replace(/[^A-Za-z0-9]/g, ''))}
-                      placeholder="Enter 6-character PIN"
-                      autoComplete="current-password"
-                      autoFocus
-                      className="w-full min-h-[46px] rounded-xl border border-slate-300 pl-3.5 pr-10 font-mono-num text-base font-bold tracking-widest text-[#0E1E5B] focus:outline-none focus:border-[#0066FF]"
-                    />
                     <button
-                      type="button"
-                      onClick={() => setShowAuthPin((v) => !v)}
-                      aria-label={showAuthPin ? 'Hide Admin PIN' : 'Show Admin PIN'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700"
+                      type="submit"
+                      disabled={submittingAuth}
+                      className="w-full min-h-[46px] rounded-xl bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
                     >
-                      {showAuthPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      <KeyRound className="h-4 w-4" />
+                      {submittingAuth ? 'Saving Admin PIN...' : 'Set Admin PIN & Unlock'}
                     </button>
-                  </div>
-                </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleAdminLoginSubmit} className="space-y-4">
+                    <div>
+                      <label
+                        htmlFor="admin-login-pin"
+                        className="block text-xs font-semibold text-slate-700 mb-1.5"
+                      >
+                        Admin PIN
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="admin-login-pin"
+                          type={showAuthPin ? 'text' : 'password'}
+                          maxLength={6}
+                          value={adminPinInput}
+                          onChange={(e) =>
+                            setAdminPinInput(e.target.value.replace(/[^A-Za-z0-9]/g, ''))
+                          }
+                          placeholder="Enter 6-character PIN"
+                          autoComplete="current-password"
+                          autoFocus
+                          className="w-full min-h-[46px] rounded-xl border border-slate-300 pl-3.5 pr-10 font-mono-num text-base font-bold tracking-widest text-[#0E1E5B] focus:outline-none focus:border-[#0066FF]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowAuthPin((v) => !v)}
+                          aria-label={showAuthPin ? 'Hide Admin PIN' : 'Show Admin PIN'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700"
+                        >
+                          {showAuthPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
 
-                <button
-                  type="submit"
-                  disabled={submittingAuth}
-                  className="w-full min-h-[46px] rounded-xl bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                >
-                  <Unlock className="h-4 w-4" />
-                  {submittingAuth ? 'Verifying PIN...' : 'Unlock Admin Panel'}
-                </button>
-              </form>
+                    <button
+                      type="submit"
+                      disabled={submittingAuth}
+                      className="w-full min-h-[46px] rounded-xl bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Unlock className="h-4 w-4" />
+                      {submittingAuth ? 'Verifying PIN...' : 'Unlock Admin Panel'}
+                    </button>
+                  </form>
+                )}
+              </>
             )}
 
             {authError && (
@@ -1508,32 +1712,42 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
               </p>
             )}
 
-            <div className="pt-4 border-t border-slate-200 space-y-2.5">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-slate-700">Firebase Cloud Admin Access</span>
-                <span className="font-mono-num text-[11px] text-slate-500">
-                  {serverReachable === false ? 'Offline / APK Mode' : 'Cloud Ready'}
-                </span>
+            {authGateLayout.primaryMode === 'firebase-cloud' ? (
+              <div className="pt-3 border-t border-slate-200 text-center">
+                <button
+                  type="button"
+                  onClick={() => setShowServerPinInCloud((v) => !v)}
+                  className="text-xs font-semibold text-slate-500 hover:text-[#0066FF] transition-colors"
+                >
+                  {showServerPinInCloud
+                    ? 'Hide Local Server Admin PIN Form'
+                    : 'Using a local Node server instead? Enter Server Admin PIN'}
+                </button>
               </div>
-              <p className="text-[11px] text-slate-500 leading-relaxed">
-                {serverReachable === false
-                  ? 'Local server is not running (e.g., standalone Android APK). Sign in with your Firebase Admin Google account to manage MPINs and users directly in Firebase.'
-                  : 'Or unlock directly in Firebase Cloud Mode using your authorized Admin Google account.'}
-              </p>
-              <button
-                type="button"
-                onClick={() => void handleConnectFirebase(true)}
-                disabled={connectingFirebase}
-                className="w-full min-h-[42px] rounded-xl border border-[#84B8F6] bg-[#EAF4FF] hover:bg-[#DCEBFF] disabled:opacity-60 text-[#0052CC] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-              >
-                <Cloud className="h-4 w-4" />
-                {connectingFirebase
-                  ? 'Connecting Firebase Admin...'
-                  : firebaseUser?.emailVerified && isFirebaseAdmin
-                    ? `Open Cloud Admin (${firebaseUser.email})`
-                    : 'Sign in with Firebase Admin Account'}
-              </button>
-            </div>
+            ) : (
+              <div className="pt-4 border-t border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-700">Firebase Cloud Admin Access</span>
+                  <span className="font-mono-num text-[11px] text-slate-500">Cloud Ready</span>
+                </div>
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Or unlock directly in Firebase Cloud Mode using your authorized Admin Google account.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleConnectFirebase(true)}
+                  disabled={connectingFirebase}
+                  className="w-full min-h-[42px] rounded-xl border border-[#84B8F6] bg-[#EAF4FF] hover:bg-[#DCEBFF] disabled:opacity-60 text-[#0052CC] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Cloud className="h-4 w-4" />
+                  {connectingFirebase
+                    ? 'Connecting Firebase Admin...'
+                    : firebaseUser?.emailVerified && isFirebaseAdmin
+                      ? `Open Cloud Admin (${firebaseUser.email})`
+                      : 'Sign in with Firebase Admin Account'}
+                </button>
+              </div>
+            )}
           </div>
         </main>
       </div>
@@ -1546,25 +1760,26 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
       {/* 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-4 sm:px-6 py-3">
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4 sm:gap-8">
-          <div className="flex items-center gap-2.5 shrink-0">
-            <span className="font-display text-lg font-bold tracking-tight text-[#0E1E5B] whitespace-nowrap">
-              RailOne Admin Console
+      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-4 sm:px-6 py-2.5">
+        <div className="max-w-7xl mx-auto flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-display text-base xl:text-lg font-bold tracking-tight text-[#0E1E5B] whitespace-nowrap">
+              RailOne Web Admin
             </span>
             {isFirebaseCloudOnly && (
               <span className="text-[11px] font-semibold text-[#0066FF] bg-[#EAF4FF] px-2 py-0.5 rounded-md whitespace-nowrap">
-                Firebase Cloud Mode
+                Cloud
               </span>
             )}
           </div>
 
-          <nav aria-label="Admin Navigation" className="flex items-center gap-5 overflow-x-auto">
+          <nav aria-label="Admin Navigation" className="flex items-center gap-3.5 xl:gap-5 overflow-x-auto min-w-0">
             {(
               [
                 { id: 'overview', label: 'Overview' },
                 { id: 'serial', label: 'Serial-Wise MPINs' },
                 { id: 'registry', label: 'MPIN Registry' },
+                { id: 'users', label: 'Users & History' },
                 { id: 'logs', label: 'Audit Logs' },
                 { id: 'firebase', label: 'Firebase Account' },
                 { id: 'security', label: 'Admin Security' },
@@ -1574,7 +1789,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`py-2 text-sm font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors ${
+                className={`py-2 text-[13px] font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors ${
                   activeTab === tab.id
                     ? 'border-[#0066FF] text-[#0066FF]'
                     : 'border-transparent text-slate-600 hover:text-slate-900'
@@ -1589,14 +1804,15 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
             <button
               type="button"
               onClick={onBackToApp}
-              className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs sm:text-sm font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors"
+              className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors"
             >
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="h-3.5 w-3.5" />
               Back to App
             </button>
             <button
               type="button"
               onClick={() => {
+                explicitlyLockedRef.current = true;
                 setAdminToken(null);
                 setFirebaseCloudUnlocked(false);
                 setAdminPinInput('');
@@ -1607,7 +1823,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 setActiveTab('overview');
               }}
               aria-label="Lock Admin Panel"
-              className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs sm:text-sm font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
+              className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
             >
               <LogOut className="h-3.5 w-3.5" />
               Lock Admin
@@ -1814,10 +2030,10 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
               <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
                 <div>
                   <h1 className="font-display text-xl font-bold text-slate-900">
-                    Bulk Unique MPIN Generator (Up to 1,00,000)
+                    Bulk Unique MPIN Generator (1 Lakh+ · A-Z, a-z, 0-9)
                   </h1>
                   <p className="text-sm text-slate-600 mt-1">
-                    Generate cryptographically unique 6-character mixed-case alphanumeric MPINs for RailOne user login &amp; binding.
+                    Generate 1,00,000+ unique 6-character MPINs (uppercase, lowercase &amp; digits) across 56.8B+ possible combinations. One MPIN unlocks one APK user permanently and tracks all history.
                   </p>
                 </div>
 
@@ -1865,6 +2081,35 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 </div>
               </div>
 
+              <div className="rounded-xl border border-[#D4E6FA] bg-[#F4F9FF] px-4 py-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[#0E1E5B]">Firebase Web Admin Panel URL: </span>
+                    <code className="font-mono-num text-[#0052CC] break-all">
+                      {FIREBASE_WEB_ADMIN_URL}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyPin(FIREBASE_WEB_ADMIN_URL)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#84B8F6] text-[11px] font-semibold text-[#0052CC] hover:bg-[#EAF4FF] shrink-0"
+                  >
+                    {copiedMpin === FIREBASE_WEB_ADMIN_URL ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-600" /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" /> Copy Admin URL
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-600 font-mono-num break-all">
+                  Shared Firebase Backend (Web Admin + Android APK): {firebaseConfig.projectId} · DB {firebaseConfig.firestoreDatabaseId}
+                </p>
+              </div>
+
               {pendingClearScope && (
                 <div
                   role="alertdialog"
@@ -1906,35 +2151,50 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 </div>
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100">
-                <div>
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 pt-3 border-t border-slate-100 items-end">
+                <div className="md:col-span-5">
                   <span className="block text-xs font-semibold text-slate-700 mb-2">
-                    Batch Quantity
+                    Batch Quantity (Min 1 Lakh Recommended)
                   </span>
-                  <div className="grid grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-xl">
-                    {[
-                      { value: 100, label: '100' },
-                      { value: 1000, label: '1K' },
-                      { value: 10000, label: '10K' },
-                      { value: 100000, label: '1 Lakh' },
-                    ].map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setBatchCount(opt.value)}
-                        className={`min-h-[38px] rounded-lg text-xs font-semibold tabular-nums transition-colors ${
-                          batchCount === opt.value
-                            ? 'bg-white text-[#0066FF] shadow-2xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+                  <div className="flex items-center gap-2">
+                    <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl flex-1">
+                      {[
+                        { value: 100000, label: '1 Lakh' },
+                        { value: 200000, label: '2 Lakh' },
+                        { value: 500000, label: '5 Lakh' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setBatchCount(opt.value)}
+                          className={`min-h-[36px] rounded-lg text-xs font-semibold tabular-nums transition-colors ${
+                            batchCount === opt.value
+                              ? 'bg-white text-[#0066FF] shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500000}
+                      value={batchCount}
+                      onChange={(e) => {
+                        const parsed = Number.parseInt(e.target.value || '100000', 10);
+                        if (!Number.isNaN(parsed)) {
+                          setBatchCount(Math.min(500000, Math.max(1, parsed)));
+                        }
+                      }}
+                      aria-label="Custom MPIN batch count"
+                      className="w-28 min-h-[44px] rounded-xl border border-slate-300 px-3 font-mono-num text-xs font-semibold text-slate-800 focus:outline-none focus:border-[#0066FF]"
+                    />
                   </div>
                 </div>
 
-                <div>
+                <div className="md:col-span-3">
                   <label
                     htmlFor="mpin-expiry-select"
                     className="block text-xs font-semibold text-slate-700 mb-2"
@@ -1947,14 +2207,14 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                     onChange={(e) => setExpiryDays(e.target.value)}
                     className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-800 focus:outline-none focus:border-[#0066FF]"
                   >
-                    <option value="">No Expiry (Lifetime until blocked)</option>
+                    <option value="">No Expiry (Lifetime)</option>
                     <option value="30">Valid for 30 Days</option>
                     <option value="90">Valid for 90 Days</option>
                     <option value="365">Valid for 365 Days</option>
                   </select>
                 </div>
 
-                <div className="flex items-end">
+                <div className="md:col-span-4">
                   <button
                     type="button"
                     onClick={() => void handleGenerateBatch()}
@@ -1962,11 +2222,18 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                     className="w-full min-h-[44px] px-5 rounded-xl bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-sm font-semibold transition-colors whitespace-nowrap"
                   >
                     {generating
-                      ? `Generating ${formatIndianNumber(batchCount)} MPINs...`
-                      : `Generate ${formatIndianNumber(batchCount)} Unique MPINs`}
+                      ? generationProgress
+                        ? `Saving ${formatIndianNumber(generationProgress.done)} / ${formatIndianNumber(generationProgress.total)} MPINs...`
+                        : `Generating ${formatIndianNumber(batchCount)} MPINs...`
+                      : `Generate ${formatIndianNumber(isFirebaseCloudOnly ? Math.min(100000, batchCount) : batchCount)} Unique MPINs`}
                   </button>
                 </div>
               </div>
+              {isFirebaseCloudOnly && (
+                <p className="text-[11px] text-slate-500">
+                  Firebase Cloud Mode writes each MPIN directly to Firestore (<code className="font-mono-num">mpinCodes</code>) in 400-doc batches so Android APK can claim them immediately (Spark free tier allows ~20,000 writes/day; Blaze tier supports full 1,00,000+ batches).
+                </p>
+              )}
 
               {lastBatchResult && (
                 <div className="pt-4 border-t border-slate-200 space-y-3">
@@ -2645,6 +2912,140 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
           </section>
         )}
 
+        {/* USERS & LINKED MPIN HISTORY TAB */}
+        {activeTab === 'users' && (
+          <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-lg font-bold text-slate-900">
+                  APK Users &amp; Linked MPIN History
+                </h1>
+                <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                  {formatIndianNumber(userAccountsTotal)} user accounts stored by Unique ID &amp; MPIN
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative min-w-[220px]">
+                  <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={userQuery}
+                    onChange={(e) => setUserQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void loadUserAccounts(1);
+                    }}
+                    placeholder="Search MPIN, Unique ID, Name, Mobile..."
+                    aria-label="Search user histories"
+                    className="w-full min-h-[40px] rounded-xl border border-slate-300 pl-9 pr-3 text-xs text-slate-800 focus:outline-none focus:border-[#0066FF]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadUserAccounts(1)}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#0066FF] hover:bg-[#0052CC] text-white text-xs font-semibold"
+                >
+                  Search / Refresh
+                </button>
+              </div>
+            </div>
+
+            {loadingUsers ? (
+              <div className="py-12 text-center text-sm text-slate-500">
+                Loading user account histories...
+              </div>
+            ) : userAccounts.length === 0 ? (
+              <div className="py-12 text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-xl">
+                No unlocked APK users found yet. Once a user enters an Active MPIN, their unique ID, wallet, and booking history appear here.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 font-semibold">
+                      <th className="py-2.5 pr-3">Unique User ID</th>
+                      <th className="py-2.5 px-3">Bound MPIN</th>
+                      <th className="py-2.5 px-3">User Name</th>
+                      <th className="py-2.5 px-3">Mobile</th>
+                      <th className="py-2.5 px-3 text-right">R-Wallet</th>
+                      <th className="py-2.5 px-3 text-right">Bookings</th>
+                      <th className="py-2.5 px-3 text-right">Wallet Txns</th>
+                      <th className="py-2.5 px-3">Last Updated</th>
+                      <th className="py-2.5 pl-3 text-right">History</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {userAccounts.map((u) => (
+                      <tr key={u.userKey} className="hover:bg-slate-50">
+                        <td className="py-2.5 pr-3 font-mono-num text-slate-600 whitespace-nowrap">
+                          {u.userKey}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-num font-bold text-[#0E1E5B] whitespace-nowrap">
+                          {u.mpin || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                          {u.userName}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-num text-slate-700 tabular-nums whitespace-nowrap">
+                          {u.userMobile || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-num font-semibold text-right text-emerald-700 tabular-nums whitespace-nowrap">
+                          ₹{u.rWalletBalance.toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-num font-semibold text-right tabular-nums">
+                          {u.bookingsCount}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-num text-right tabular-nums text-slate-600">
+                          {u.walletTransactionsCount}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono-num text-slate-500 tabular-nums whitespace-nowrap">
+                          {formatDateTime(u.updatedAt)}
+                        </td>
+                        <td className="py-2.5 pl-3 text-right whitespace-nowrap">
+                          {u.mpin ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenDetail(u.mpin as string)}
+                              className="px-2.5 py-1 rounded-lg border border-[#84B8F6] bg-[#EAF4FF] hover:bg-[#DCEBFF] text-[#0052CC] font-semibold"
+                            >
+                              View History
+                            </button>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs text-slate-600">
+              <span className="tabular-nums">
+                Page {userAccountsPage} of {userAccountsTotalPages}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={userAccountsPage <= 1}
+                  onClick={() => void loadUserAccounts(userAccountsPage - 1)}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-200 disabled:opacity-40 font-semibold"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={userAccountsPage >= userAccountsTotalPages}
+                  onClick={() => void loadUserAccounts(userAccountsPage + 1)}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-200 disabled:opacity-40 font-semibold"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* AUDIT LOGS TAB */}
         {activeTab === 'logs' && (
           <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
@@ -2839,6 +3240,35 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 </div>
               </div>
 
+              <div className="rounded-xl border border-[#D4E6FA] bg-[#F4F9FF] p-3.5 space-y-1.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[#0E1E5B]">Hosted Web Admin Panel URL: </span>
+                    <code className="font-mono-num text-[#0052CC] break-all">
+                      {FIREBASE_WEB_ADMIN_URL}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyPin(FIREBASE_WEB_ADMIN_URL)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#84B8F6] text-[11px] font-semibold text-[#0052CC] hover:bg-[#EAF4FF] shrink-0"
+                  >
+                    {copiedMpin === FIREBASE_WEB_ADMIN_URL ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-600" /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" /> Copy URL
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-600 font-mono-num break-all">
+                  Alternate Domain: {FIREBASE_HOSTING_ALT_ORIGIN}/admin
+                </p>
+              </div>
+
               {firebaseUser && isFirebaseAdmin && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100">
                   <div className="border border-slate-200 rounded-xl p-3.5">
@@ -2901,19 +3331,24 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                     <table className="w-full text-left border-collapse text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 text-slate-500 font-semibold">
-                          <th className="py-2.5 pr-3">User Name</th>
+                          <th className="py-2.5 pr-3">Unique ID</th>
+                          <th className="py-2.5 px-3">User Name</th>
                           <th className="py-2.5 px-3">Mobile</th>
                           <th className="py-2.5 px-3">Bound MPIN</th>
                           <th className="py-2.5 px-3 text-right">R-Wallet</th>
                           <th className="py-2.5 px-3 text-right">Bookings</th>
                           <th className="py-2.5 px-3">Google Email</th>
-                          <th className="py-2.5 pl-3">Last Synced</th>
+                          <th className="py-2.5 px-3">Last Synced</th>
+                          <th className="py-2.5 pl-3 text-right">History</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {cloudUsers.map((u) => (
-                          <tr key={`${u.uid}-${u.accountKey}`} className="hover:bg-slate-50">
-                            <td className="py-2.5 pr-3 font-semibold text-slate-900 whitespace-nowrap">
+                          <tr key={`${u.uid}-${u.userKey}`} className="hover:bg-slate-50">
+                            <td className="py-2.5 pr-3 font-mono-num text-slate-600 whitespace-nowrap">
+                              {u.userKey}
+                            </td>
+                            <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
                               {u.userName}
                             </td>
                             <td className="py-2.5 px-3 font-mono-num text-slate-700 tabular-nums whitespace-nowrap">
@@ -2931,8 +3366,21 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                             <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
                               {u.email || '—'}
                             </td>
-                            <td className="py-2.5 pl-3 font-mono-num text-slate-500 tabular-nums whitespace-nowrap">
+                            <td className="py-2.5 px-3 font-mono-num text-slate-500 tabular-nums whitespace-nowrap">
                               {formatDateTime(u.updatedAt)}
+                            </td>
+                            <td className="py-2.5 pl-3 text-right whitespace-nowrap">
+                              {u.mpin ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOpenDetail(u.mpin as string)}
+                                  className="px-2.5 py-1 rounded-lg border border-[#84B8F6] bg-[#EAF4FF] hover:bg-[#DCEBFF] text-[#0052CC] font-semibold"
+                                >
+                                  View History
+                                </button>
+                              ) : (
+                                '—'
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -3256,6 +3704,89 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 )}
               </button>
             </div>
+
+            {selectedDetail.userAccount && (
+              <div className="space-y-3 pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold text-slate-800">
+                    Stored User Account &amp; History
+                  </h4>
+                  <span className="font-mono-num text-[11px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md">
+                    ID: {selectedDetail.userAccount.userKey}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div className="border border-slate-200 rounded-xl p-2.5">
+                    <p className="text-slate-500 text-[11px]">R-Wallet Balance</p>
+                    <p className="font-mono-num font-bold text-emerald-700 mt-0.5 tabular-nums">
+                      ₹{selectedDetail.userAccount.rWalletBalance.toLocaleString('en-IN')}
+                    </p>
+                  </div>
+                  <div className="border border-slate-200 rounded-xl p-2.5">
+                    <p className="text-slate-500 text-[11px]">Total Bookings</p>
+                    <p className="font-mono-num font-bold text-slate-900 mt-0.5 tabular-nums">
+                      {selectedDetail.userAccount.bookingsCount}
+                    </p>
+                  </div>
+                  <div className="border border-slate-200 rounded-xl p-2.5">
+                    <p className="text-slate-500 text-[11px]">Wallet Txns</p>
+                    <p className="font-mono-num font-bold text-slate-900 mt-0.5 tabular-nums">
+                      {selectedDetail.userAccount.walletTransactionsCount}
+                    </p>
+                  </div>
+                </div>
+
+                {selectedDetail.userAccount.recentBookings.length > 0 && (
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-semibold text-slate-600">Recent Ticket Bookings</p>
+                    <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                      {selectedDetail.userAccount.recentBookings.map((bk) => (
+                        <div
+                          key={bk.id}
+                          className="flex items-center justify-between gap-2 text-[11px] border border-slate-100 rounded-lg px-2.5 py-1.5 bg-slate-50/70"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-800 truncate">{bk.title}</p>
+                            <p className="text-slate-500 font-mono-num truncate">
+                              {bk.fromCode && bk.toCode ? `${bk.fromCode} → ${bk.toCode}` : bk.kind}
+                              {bk.pnrOrUts ? ` · ${bk.pnrOrUts}` : ''}
+                            </p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <p className="font-mono-num font-bold text-slate-900">₹{bk.fare}</p>
+                            <p className="text-[10px] text-slate-500">{bk.status}</p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {selectedDetail.userAccount.recentWalletTransactions.length > 0 && (
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-semibold text-slate-600">Recent Wallet Transactions</p>
+                    <div className="space-y-1 max-h-28 overflow-y-auto">
+                      {selectedDetail.userAccount.recentWalletTransactions.map((tx) => (
+                        <div
+                          key={tx.id}
+                          className="flex items-center justify-between gap-2 text-[11px] border border-slate-100 rounded-lg px-2.5 py-1.5"
+                        >
+                          <span className="text-slate-700 truncate">{tx.title}</span>
+                          <span
+                            className={`font-mono-num font-semibold shrink-0 ${
+                              tx.type === 'credit' ? 'text-emerald-700' : 'text-slate-900'
+                            }`}
+                          >
+                            {tx.type === 'credit' ? '+' : '-'}₹{tx.amount}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2 pt-2 border-t border-slate-100">
               <h4 className="text-xs font-semibold text-slate-700">Recent Verification History</h4>

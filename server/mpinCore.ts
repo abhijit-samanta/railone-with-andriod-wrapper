@@ -72,6 +72,7 @@ export interface VerifyUserMpinResult {
 }
 
 export const ONE_LAKH = 100_000;
+export const MAX_BATCH_SIZE = 5 * ONE_LAKH;
 export const MAX_MPIN_POOL = 62 ** 6;
 export const MAX_FAILED_ATTEMPTS_BEFORE_BLOCK = 5;
 
@@ -148,8 +149,8 @@ export function generateUniqueMpins(
   count: number,
   existingSet: ReadonlySet<string>
 ): string[] {
-  if (!Number.isInteger(count) || count < 1 || count > ONE_LAKH) {
-    throw new Error(`Batch count must be an integer between 1 and ${ONE_LAKH}.`);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_BATCH_SIZE) {
+    throw new Error(`Batch count must be an integer between 1 and ${MAX_BATCH_SIZE}.`);
   }
   if (existingSet.size + count > MAX_MPIN_POOL) {
     throw new Error(`Cannot generate ${count} unique MPINs: pool capacity exceeded.`);
@@ -343,6 +344,124 @@ export interface StoredUserAccountRecord {
   updatedAt: string;
 }
 
+export interface BookingHistorySummaryItem {
+  id: string;
+  kind: string;
+  title: string;
+  fromCode: string;
+  toCode: string;
+  fare: number;
+  status: string;
+  pnrOrUts: string;
+  dateLabel: string;
+}
+
+export interface WalletTxHistorySummaryItem {
+  id: string;
+  title: string;
+  amount: number;
+  type: string;
+  date: string;
+  refId: string;
+}
+
+export interface ComplaintHistorySummaryItem {
+  id: string;
+  category: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface UserAccountHistorySummary {
+  userKey: string;
+  userName: string;
+  userMobile: string;
+  mpin: string | null;
+  rWalletBalance: number;
+  bookingsCount: number;
+  walletTransactionsCount: number;
+  passengersCount: number;
+  complaintsCount: number;
+  feedbacksCount: number;
+  recentBookings: BookingHistorySummaryItem[];
+  recentWalletTransactions: WalletTxHistorySummaryItem[];
+  recentComplaints: ComplaintHistorySummaryItem[];
+  updatedAt: string;
+}
+
+function summarizeUserAccount(acc: StoredUserAccountRecord): UserAccountHistorySummary {
+  const snap = acc.snapshot ?? {};
+  const profileObj =
+    snap.profile && typeof snap.profile === 'object' && !Array.isArray(snap.profile)
+      ? (snap.profile as Record<string, unknown>)
+      : {};
+  const bookingsRaw = Array.isArray(snap.bookings) ? snap.bookings : [];
+  const walletTxRaw = Array.isArray(snap.walletTransactions) ? snap.walletTransactions : [];
+  const passengersRaw = Array.isArray(snap.savedPassengers) ? snap.savedPassengers : [];
+  const complaintsRaw = Array.isArray(snap.complaints) ? snap.complaints : [];
+  const feedbacksRaw = Array.isArray(snap.feedbacks) ? snap.feedbacks : [];
+
+  const rWalletBalance = Number(profileObj.rWalletBalance ?? 0) || 0;
+
+  const recentBookings: BookingHistorySummaryItem[] = bookingsRaw.slice(0, 15).map((raw, idx) => {
+    const b = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    return {
+      id: String(b.id ?? `bk-${idx + 1}`),
+      kind: String(b.kind ?? 'ticket'),
+      title: String(b.title ?? 'Ticket Booking'),
+      fromCode: String(b.fromCode ?? ''),
+      toCode: String(b.toCode ?? ''),
+      fare: Number(b.fare ?? 0) || 0,
+      status: String(b.status ?? 'Confirmed'),
+      pnrOrUts: String(b.pnrOrUts ?? b.utsNumber ?? b.pnr ?? ''),
+      dateLabel: String(b.bookingDateLabel ?? b.date ?? ''),
+    };
+  });
+
+  const recentWalletTransactions: WalletTxHistorySummaryItem[] = walletTxRaw
+    .slice(0, 15)
+    .map((raw, idx) => {
+      const tx = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+      return {
+        id: String(tx.id ?? `tx-${idx + 1}`),
+        title: String(tx.title ?? 'Wallet Transaction'),
+        amount: Number(tx.amount ?? 0) || 0,
+        type: String(tx.type ?? 'debit'),
+        date: String(tx.date ?? ''),
+        refId: String(tx.refId ?? ''),
+      };
+    });
+
+  const recentComplaints: ComplaintHistorySummaryItem[] = complaintsRaw
+    .slice(0, 10)
+    .map((raw, idx) => {
+      const c = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+      return {
+        id: String(c.id ?? `cmp-${idx + 1}`),
+        category: String(c.category ?? c.type ?? 'Support'),
+        status: String(c.status ?? 'Submitted'),
+        createdAt: String(c.createdAt ?? c.date ?? ''),
+      };
+    });
+
+  return {
+    userKey: acc.userKey,
+    userName: acc.userName,
+    userMobile: acc.userMobile,
+    mpin: acc.mpin,
+    rWalletBalance,
+    bookingsCount: bookingsRaw.length,
+    walletTransactionsCount: walletTxRaw.length,
+    passengersCount: passengersRaw.length,
+    complaintsCount: complaintsRaw.length,
+    feedbacksCount: feedbacksRaw.length,
+    recentBookings,
+    recentWalletTransactions,
+    recentComplaints,
+    updatedAt: acc.updatedAt,
+  };
+}
+
 export class MpinDatabase {
   private readonly db: DatabaseSync;
   private readonly isMemoryDb: boolean;
@@ -425,6 +544,7 @@ export class MpinDatabase {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_user_accounts_mobile ON user_accounts(user_mobile);
+      CREATE INDEX IF NOT EXISTS idx_user_accounts_mpin ON user_accounts(mpin);
     `);
 
     const cols = this.db.prepare('PRAGMA table_info(mpins)').all() as Array<{ name?: string }>;
@@ -1149,20 +1269,26 @@ export class MpinDatabase {
   getMpinDetail(mpin: string): {
     record: MpinRecord | null;
     logs: LoginAuditLogRecord[];
+    userAccount: UserAccountHistorySummary | null;
   } {
     const clean = mpin.trim();
     const row = this.db.prepare('SELECT * FROM mpins WHERE mpin = ?').get(clean) as
       | SqliteMpinRow
       | undefined;
     if (!row) {
-      return { record: null, logs: [] };
+      return { record: null, logs: [], userAccount: null };
     }
     const logRows = this.db
       .prepare('SELECT * FROM login_audit_logs WHERE mpin = ? ORDER BY id DESC LIMIT 25')
       .all(clean) as unknown as SqliteAuditRow[];
+    const mapped = mapMpinRow(row);
+    const linkedAcc =
+      (mapped.boundUserKey ? this.getUserAccount(mapped.boundUserKey) : null) ??
+      this.getUserAccountByMpin(clean);
     return {
-      record: mapMpinRow(row),
+      record: mapped,
       logs: logRows.map(mapAuditRow),
+      userAccount: linkedAcc ? summarizeUserAccount(linkedAcc) : null,
     };
   }
 
@@ -1401,6 +1527,163 @@ export class MpinDatabase {
     };
   }
 
+  getUserAccountByMpin(mpin: string): StoredUserAccountRecord | null {
+    const cleanMpin = mpin.trim();
+    if (!cleanMpin) return null;
+    const row = this.db
+      .prepare('SELECT * FROM user_accounts WHERE mpin = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(cleanMpin) as
+      | {
+          user_key: string;
+          user_name: string;
+          user_mobile: string;
+          mpin: string | null;
+          snapshot_json: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    let parsedSnapshot: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(row.snapshot_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        parsedSnapshot = parsed as Record<string, unknown>;
+      }
+    } catch {
+      parsedSnapshot = null;
+    }
+    return {
+      userKey: String(row.user_key),
+      userName: String(row.user_name),
+      userMobile: String(row.user_mobile),
+      mpin: row.mpin ? String(row.mpin) : null,
+      snapshot: parsedSnapshot,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  ensureUserAccountInitialized(params: {
+    userKey: string;
+    userName: string;
+    userMobile: string;
+    mpin: string;
+    nowIso?: string;
+  }): void {
+    const cleanKey = params.userKey.trim().toLowerCase();
+    const cleanMpin = params.mpin.trim();
+    if (!cleanKey || !isValidMpinFormat(cleanMpin)) return;
+
+    const cleanName = params.userName.trim() || 'RailOne User';
+    const cleanMobile = params.userMobile.replace(/\D/g, '');
+    const nowIso = params.nowIso ?? new Date().toISOString();
+
+    const defaultSnapshot = JSON.stringify({
+      profile: {
+        name: cleanName,
+        userId: cleanKey,
+        mobile: cleanMobile,
+        rWalletBalance: 5001,
+        mpinSet: true,
+        isGuest: false,
+      },
+      bookings: [],
+      savedPassengers: [],
+      walletTransactions: [],
+      complaints: [],
+      feedbacks: [],
+    });
+
+    this.db
+      .prepare(
+        `INSERT INTO user_accounts (user_key, user_name, user_mobile, mpin, snapshot_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_key) DO UPDATE SET
+           mpin = COALESCE(user_accounts.mpin, excluded.mpin)`
+      )
+      .run(cleanKey, cleanName, cleanMobile, cleanMpin, defaultSnapshot, nowIso);
+
+    this.db
+      .prepare('UPDATE mpins SET bound_user_key = COALESCE(bound_user_key, ?) WHERE mpin = ?')
+      .run(cleanKey, cleanMpin);
+  }
+
+  listUserAccounts(params?: {
+    q?: string;
+    page?: number;
+    limit?: number;
+  }): {
+    items: UserAccountHistorySummary[];
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  } {
+    const page = Math.max(1, Math.floor(Number(params?.page ?? 1) || 1));
+    const limit = Math.min(200, Math.max(1, Math.floor(Number(params?.limit ?? 50) || 50)));
+    const offset = (page - 1) * limit;
+
+    const conditions: string[] = [];
+    const args: Array<string | number> = [];
+
+    const q = (params?.q ?? '').trim();
+    if (q) {
+      const like = `%${q}%`;
+      conditions.push(
+        "(user_key LIKE ? OR user_name LIKE ? OR user_mobile LIKE ? OR COALESCE(mpin, '') LIKE ?)"
+      );
+      args.push(like, like, like, like);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM user_accounts ${whereClause}`)
+      .get(...args) as { cnt?: number } | undefined;
+    const total = Number(countRow?.cnt ?? 0);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM user_accounts ${whereClause}
+         ORDER BY updated_at DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...args, limit, offset) as Array<{
+      user_key: string;
+      user_name: string;
+      user_mobile: string;
+      mpin: string | null;
+      snapshot_json: string;
+      updated_at: string;
+    }>;
+
+    const items = rows.map((row) => {
+      let parsedSnapshot: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(row.snapshot_json) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedSnapshot = parsed as Record<string, unknown>;
+        }
+      } catch {
+        parsedSnapshot = null;
+      }
+      return summarizeUserAccount({
+        userKey: String(row.user_key),
+        userName: String(row.user_name),
+        userMobile: String(row.user_mobile),
+        mpin: row.mpin ? String(row.mpin) : null,
+        snapshot: parsedSnapshot,
+        updatedAt: String(row.updated_at),
+      });
+    });
+
+    return {
+      items,
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
+  }
+
   saveUserSnapshot(params: {
     userKey: string;
     userName: string;
@@ -1431,6 +1714,12 @@ export class MpinDatabase {
            updated_at = excluded.updated_at`
       )
       .run(cleanKey, cleanName, cleanMobile, cleanMpin, snapshotJson, updatedAt);
+
+    if (cleanMpin) {
+      this.db
+        .prepare('UPDATE mpins SET bound_user_key = COALESCE(bound_user_key, ?) WHERE mpin = ?')
+        .run(cleanKey, cleanMpin);
+    }
 
     this.checkpointWal();
     return { updatedAt };

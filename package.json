@@ -7,8 +7,10 @@
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
+    "build:web-admin": "VITE_APP_MODE=web-admin vite build",
+    "deploy:hosting": "vite build && firebase deploy --only hosting",
     "preview": "vite preview",
-    "cap:sync": "vite build && cap sync android",
+    "cap:sync": "VITE_APP_MODE=apk vite build && cap sync android",
     "cap:open": "cap open android",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"

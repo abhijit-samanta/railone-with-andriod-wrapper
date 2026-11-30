@@ -1,8 +1,10 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -114,6 +116,9 @@ export async function testConnection(): Promise<FirestoreConnectionStatus> {
 }
 
 void testConnection();
+void getRedirectResult(auth).catch(() => {
+  // ignore redirect errors when no redirect flow is active
+});
 
 export function formatFirebaseAuthError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
@@ -131,7 +136,7 @@ export function formatFirebaseAuthError(err: unknown): string {
     code === 'auth/operation-not-supported-in-this-environment' ||
     raw.includes('operation-not-supported-in-this-environment')
   ) {
-    return 'Google popup login requires HTTPS/browser context. For APK builds, point CAPACITOR_SERVER_URL to your live HTTPS URL or use the web console.';
+    return 'Google sign-in requires HTTPS context or Firebase Hosting URL.';
   }
   if (code === 'auth/network-request-failed' || raw.includes('network-request-failed')) {
     return 'Network error reaching Firebase Auth. Please check your internet connection.';
@@ -140,9 +145,22 @@ export function formatFirebaseAuthError(err: unknown): string {
 }
 
 export async function signInWithGoogle(): Promise<User> {
-  const credential = await signInWithPopup(auth, googleAuthProvider);
-  await testConnection();
-  return credential.user;
+  try {
+    const credential = await signInWithPopup(auth, googleAuthProvider);
+    await testConnection();
+    return credential.user;
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/popup-blocked'
+    ) {
+      await signInWithRedirect(auth, googleAuthProvider);
+      // Redirect navigates away; return currentUser if immediately available
+      if (auth.currentUser) return auth.currentUser;
+    }
+    throw err;
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {

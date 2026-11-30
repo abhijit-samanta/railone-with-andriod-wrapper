@@ -6,6 +6,7 @@ import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  MAX_BATCH_SIZE,
   MpinDatabase,
   ONE_LAKH,
   isValidSixDigitMpin,
@@ -189,7 +190,15 @@ async function startServer(): Promise<void> {
       60 * 60 * 24 * 30
     );
 
-    const storedAccount = mpinDb.getUserAccount(canonicalUserKey);
+    const storedAccount =
+      mpinDb.getUserAccount(canonicalUserKey) ?? mpinDb.getUserAccountByMpin(result.record.mpin);
+
+    mpinDb.ensureUserAccountInitialized({
+      userKey: canonicalUserKey,
+      userName: result.record.boundUserName || userName || 'RailOne User',
+      userMobile: result.record.boundUserMobile || userMobile,
+      mpin: result.record.mpin,
+    });
 
     res.json({
       ok: true,
@@ -394,10 +403,10 @@ async function startServer(): Promise<void> {
         ? Number(body.expiryDays)
         : null;
 
-    if (count < 1 || count > ONE_LAKH) {
+    if (count < 1 || count > MAX_BATCH_SIZE) {
       res.status(400).json({
         ok: false,
-        error: `Generation batch size must be between 1 and ${ONE_LAKH}.`,
+        error: `Generation batch size must be between 1 and ${MAX_BATCH_SIZE}.`,
       });
       return;
     }
@@ -536,6 +545,15 @@ async function startServer(): Promise<void> {
       record: updated,
       stats: mpinDb.getStats(),
     });
+  });
+
+  app.get('/api/admin/users', requireAdminAuth, (req: Request, res: Response) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const page = typeof req.query.page === 'string' ? Number(req.query.page) : 1;
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 50;
+
+    const data = mpinDb.listUserAccounts({ q, page, limit });
+    res.json({ ok: true, ...data });
   });
 
   app.get('/api/admin/logs', requireAdminAuth, (req: Request, res: Response) => {

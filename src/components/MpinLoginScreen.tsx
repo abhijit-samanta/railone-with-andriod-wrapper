@@ -273,7 +273,7 @@ export function MpinLoginScreen({
                   className="inline-flex items-center gap-1.5 rounded-full bg-white hover:bg-slate-50 border border-[#A5D3EC] px-3.5 py-1.5 text-[12px] font-semibold text-[#0E1E5B] shadow-2xs transition-colors"
                 >
                   <Cloud className="h-3.5 w-3.5 text-[#0B63E5]" />
-                  {signingInGoogle ? 'Connecting Firebase...' : 'Connect Firebase (Google Sign-In)'}
+                  {signingInGoogle ? 'Connecting Firebase...' : 'Connect Firebase (Shared Backend)'}
                 </button>
               )}
               <span className="text-[11px] font-medium text-slate-500">
@@ -444,7 +444,7 @@ export function MpinLoginScreen({
                   onClick={onOpenAdminPanel}
                   className="text-[15px] font-semibold text-[#0B63E5] hover:text-[#0E1E5B] transition-colors"
                 >
-                  Admin Panel
+                  Web Admin Panel
                 </button>
               </>
             )}
@@ -583,7 +583,7 @@ export function MpinLoginScreen({
                   onClick={onOpenAdminPanel}
                   className="text-xs font-semibold text-[#0B63E5] hover:text-[#0E1E5B] transition-colors"
                 >
-                  Admin Panel
+                  Web Admin Panel
                 </button>
               </div>
             )}
