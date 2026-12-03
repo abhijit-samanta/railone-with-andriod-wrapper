@@ -23,7 +23,7 @@
     },
     "AdminConfig": {
       "title": "AdminConfig",
-      "description": "Global Admin MPIN generation and security lock configuration.",
+      "description": "Global Admin MPIN generation, sharded pool summary, clear timestamp, and security lock configuration.",
       "type": "object",
       "properties": {
         "enforceDeviceLock": {
@@ -40,6 +40,16 @@
           "type": "string",
           "maxLength": 40
         },
+        "shardCount": {
+          "type": "integer"
+        },
+        "totalPoolCount": {
+          "type": "integer"
+        },
+        "clearedAllAt": {
+          "type": "string",
+          "maxLength": 40
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -47,9 +57,57 @@
       },
       "required": ["enforceDeviceLock", "lastBatchId", "lastSerialNumber", "lastGeneratedAt", "updatedAt"]
     },
+    "MpinShard": {
+      "title": "MpinShard",
+      "description": "Admin-only packed shard holding up to 1,000 generated MPIN records so 1,00,000 MPINs fit in ~100 documents.",
+      "type": "object",
+      "properties": {
+        "shardId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "batchId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "entries": {
+          "type": "array"
+        },
+        "entryCount": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["shardId", "batchId", "entries", "entryCount", "updatedAt"]
+    },
+    "MpinBucket": {
+      "title": "MpinBucket",
+      "description": "Deterministic SHA-256 hash lookup bucket (00..ff) mapping 20-char MPIN digests to compact serial/batch/expiry/lock metadata with zero plaintext exposure.",
+      "type": "object",
+      "properties": {
+        "bucketId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2,
+          "pattern": "^[0-9a-f]{2}$"
+        },
+        "tokens": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["bucketId", "tokens", "updatedAt"]
+    },
     "MpinCode": {
       "title": "MpinCode",
-      "description": "6-character alphanumeric MPIN token record without PII.",
+      "description": "6-character alphanumeric MPIN state record (created lazily upon claim or Admin control action, zero PII).",
       "type": "object",
       "properties": {
         "mpin": {
@@ -72,6 +130,10 @@
         "ownerUid": {
           "type": "string",
           "maxLength": 128
+        },
+        "identityHash": {
+          "type": "string",
+          "maxLength": 64
         },
         "deviceId": {
           "type": "string",
@@ -235,7 +297,7 @@
     },
     "UserRoot": {
       "title": "UserRoot",
-      "description": "Root identity document linking a verified Google account to RailOne accounts.",
+      "description": "Root identity document linking an authenticated Firebase user (Anonymous APK session or Google account) to RailOne accounts.",
       "type": "object",
       "properties": {
         "uid": {
@@ -336,9 +398,17 @@
       "schema": { "$ref": "#/entities/AdminConfig" },
       "description": "Global admin security settings and MPIN batch sequence state."
     },
+    "/mpinShards/{shardId}": {
+      "schema": { "$ref": "#/entities/MpinShard" },
+      "description": "Admin-only packed shards storing up to 1,000 generated MPINs per doc (supports 1L+ within Spark limits)."
+    },
+    "/mpinBuckets/{bucketId}": {
+      "schema": { "$ref": "#/entities/MpinBucket" },
+      "description": "SHA-256 hash buckets enabling O(1) user MPIN verification without exposing plaintext lists."
+    },
     "/mpinCodes/{mpin}": {
       "schema": { "$ref": "#/entities/MpinCode" },
-      "description": "Admin-generated 6-character alphanumeric MPIN tokens (PII-free)."
+      "description": "Sparse MPIN claim/status state records (PII-free)."
     },
     "/mpinClaims/{mpin}": {
       "schema": { "$ref": "#/entities/MpinClaim" },

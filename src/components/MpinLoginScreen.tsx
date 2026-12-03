@@ -1,27 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
-import { Cloud, LogOut, X } from 'lucide-react';
-import type { User } from 'firebase/auth';
-import {
-  formatFirebaseAuthError,
-  getFirestoreConnectionStatus,
-  subscribeFirestoreStatus,
-  testConnection,
-  type FirestoreConnectionStatus,
-} from '../lib/firebase';
+import { useRef, useState } from 'react';
+import { X } from 'lucide-react';
 
 interface MpinLoginScreenProps {
   userName: string;
   hasRegisteredMpin: boolean;
   requiresUserSetup?: boolean;
-  firebaseUser?: User | null;
-  onGoogleSignIn?: () => Promise<void>;
-  onGoogleSignOut?: () => Promise<void>;
   onSubmitMpin: (
     mpin: string
   ) => Promise<{ ok: boolean; error: string | null }> | { ok: boolean; error: string | null };
   onSwitchUser: (name: string, mobile: string) => { ok: boolean; error: string | null };
   onUseExistingMpin?: () => void;
-  onOpenAdminPanel?: () => void;
 }
 
 function FaceIdIcon() {
@@ -86,17 +74,12 @@ export function MpinLoginScreen({
   userName,
   hasRegisteredMpin,
   requiresUserSetup = false,
-  firebaseUser = null,
-  onGoogleSignIn,
-  onGoogleSignOut,
   onSubmitMpin,
   onSwitchUser,
   onUseExistingMpin,
-  onOpenAdminPanel,
 }: MpinLoginScreenProps) {
   const [digits, setDigits] = useState<string[]>(['', '', '', '', '', '']);
   const [submitting, setSubmitting] = useState(false);
-  const [signingInGoogle, setSigningInGoogle] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'error' | 'info'; message: string } | null>(
     null
   );
@@ -104,35 +87,10 @@ export function MpinLoginScreen({
   const [switchName, setSwitchName] = useState('');
   const [switchMobile, setSwitchMobile] = useState('');
   const [switchError, setSwitchError] = useState<string | null>(null);
-  const [firestoreStatus, setFirestoreStatus] = useState<FirestoreConnectionStatus>(
-    () => getFirestoreConnectionStatus()
-  );
   const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
-
-  useEffect(() => {
-    const unsub = subscribeFirestoreStatus(setFirestoreStatus);
-    return () => unsub();
-  }, []);
 
   const isUserSetupModalOpen = requiresUserSetup || showDifferentUserModal;
   const displayName = userName.trim();
-
-  const handleConnectGoogle = async () => {
-    if (!onGoogleSignIn || signingInGoogle) return;
-    setSigningInGoogle(true);
-    setSwitchError(null);
-    setFeedback(null);
-    try {
-      await testConnection();
-      await onGoogleSignIn();
-    } catch (err) {
-      const msg = formatFirebaseAuthError(err);
-      setFeedback({ kind: 'error', message: msg });
-      setSwitchError(msg);
-    } finally {
-      setSigningInGoogle(false);
-    }
-  };
 
   const handleDigitChange = (index: number, rawValue: string) => {
     const clean = rawValue.replace(/[^A-Za-z0-9]/g, '');
@@ -247,44 +205,6 @@ export function MpinLoginScreen({
                 ? 'Enter your name and mobile number'
                 : 'Returning User · Login with your registered mPIN'}
           </p>
-
-          {onGoogleSignIn && (
-            <div className="mt-3 flex flex-col items-center gap-1.5">
-              {firebaseUser ? (
-                <div className="inline-flex items-center gap-2 rounded-full bg-white/85 border border-[#BBD8FB] px-3 py-1 text-[11.5px] font-medium text-[#0E1E5B]">
-                  <Cloud className="h-3.5 w-3.5 text-emerald-600" />
-                  <span className="truncate max-w-[190px]">Firebase: {firebaseUser.email}</span>
-                  {onGoogleSignOut && (
-                    <button
-                      type="button"
-                      onClick={() => void onGoogleSignOut()}
-                      aria-label="Sign out Google Cloud Sync"
-                      className="text-slate-500 hover:text-rose-600 transition-colors"
-                    >
-                      <LogOut className="h-3 w-3" />
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleConnectGoogle()}
-                  disabled={signingInGoogle}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-white hover:bg-slate-50 border border-[#A5D3EC] px-3.5 py-1.5 text-[12px] font-semibold text-[#0E1E5B] shadow-2xs transition-colors"
-                >
-                  <Cloud className="h-3.5 w-3.5 text-[#0B63E5]" />
-                  {signingInGoogle ? 'Connecting Firebase...' : 'Connect Firebase (Shared Backend)'}
-                </button>
-              )}
-              <span className="text-[11px] font-medium text-slate-500">
-                {firestoreStatus === 'connected'
-                  ? 'Firebase Firestore: Connected'
-                  : firestoreStatus === 'checking'
-                    ? 'Firebase Firestore: Checking...'
-                    : 'Firebase Firestore: Offline'}
-              </span>
-            </div>
-          )}
 
           <p className="mt-5 mb-3.5 text-[14.5px] font-normal text-[#2D3748]">
             {hasRegisteredMpin
@@ -424,8 +344,8 @@ export function MpinLoginScreen({
             </button>
           </div>
 
-          {/* Different User? & Admin Panel Links */}
-          <div className="mt-14 flex items-center justify-center gap-6">
+          {/* Different User? Link */}
+          <div className="mt-14 flex items-center justify-center">
             <button
               type="button"
               onClick={() => {
@@ -436,18 +356,6 @@ export function MpinLoginScreen({
             >
               Different User?
             </button>
-            {onOpenAdminPanel && (
-              <>
-                <span className="text-[#CBD5E1]" aria-hidden="true">|</span>
-                <button
-                  type="button"
-                  onClick={onOpenAdminPanel}
-                  className="text-[15px] font-semibold text-[#0B63E5] hover:text-[#0E1E5B] transition-colors"
-                >
-                  Web Admin Panel
-                </button>
-              </>
-            )}
           </div>
         </div>
       </div>
@@ -492,37 +400,6 @@ export function MpinLoginScreen({
             <p className="text-xs text-slate-600">
               Enter your full name and 10-digit mobile number. New users start with a clean profile, ₹5001.00 R-Wallet balance, and no previous user history.
             </p>
-
-            {onGoogleSignIn && (
-              <div className="rounded-xl border border-[#D4E6FA] bg-[#F4F9FF] px-3.5 py-2.5 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-[11px] font-semibold text-[#0E1E5B]">
-                    {firebaseUser
-                      ? 'Firebase Connected'
-                      : firestoreStatus === 'connected'
-                        ? 'Firebase Firestore Ready'
-                        : 'Connect Firebase'}
-                  </p>
-                  <p className="text-[11px] text-slate-600 truncate">
-                    {firebaseUser
-                      ? firebaseUser.email
-                      : 'Sign in with Google to save MPIN & bookings in Firestore'}
-                  </p>
-                </div>
-                {!firebaseUser ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleConnectGoogle()}
-                    disabled={signingInGoogle}
-                    className="shrink-0 min-h-[34px] px-3 rounded-lg bg-white border border-[#84B8F6] text-[11.5px] font-semibold text-[#0B63E5] hover:bg-[#EAF4FE]"
-                  >
-                    {signingInGoogle ? 'Connecting...' : 'Connect Firebase'}
-                  </button>
-                ) : (
-                  <span className="shrink-0 text-[11px] font-semibold text-emerald-700">Synced</span>
-                )}
-              </div>
-            )}
 
             <div className="space-y-3">
               <input
@@ -576,17 +453,6 @@ export function MpinLoginScreen({
               </button>
             )}
 
-            {onOpenAdminPanel && (
-              <div className="pt-1 text-center">
-                <button
-                  type="button"
-                  onClick={onOpenAdminPanel}
-                  className="text-xs font-semibold text-[#0B63E5] hover:text-[#0E1E5B] transition-colors"
-                >
-                  Web Admin Panel
-                </button>
-              </div>
-            )}
           </form>
         </div>
       )}

@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import {
@@ -16,14 +17,20 @@ import {
   verifyAuthToken,
 } from './server/mpinCore.ts';
 import type { ClearMpinScope } from './server/mpinCore.ts';
+import {
+  buildViteMiddlewareServerOptions,
+  createDisableHmrClientPlugin,
+  isHmrDisabledEnv,
+} from './server/viteHmrPatch.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const SESSION_SIGNING_SECRET =
   process.env.SESSION_SIGNING_SECRET || crypto.randomBytes(32).toString('hex');
 
+const __serverDir = path.dirname(fileURLToPath(import.meta.url));
 const dbPath = process.env.MPIN_DB_PATH
   ? path.resolve(process.env.MPIN_DB_PATH)
-  : path.resolve(process.cwd(), '.data', 'railone_mpin.db');
+  : path.resolve(__serverDir, '.data', 'railone_mpin.db');
 const mpinDb = new MpinDatabase(dbPath);
 
 function getEnvAdminMpin(): string {
@@ -97,7 +104,7 @@ function resolveCanonicalUserKey(userKey: string, userMobile: string, fallbackMp
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '16mb' }));
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
     if (
@@ -275,6 +282,11 @@ async function startServer(): Promise<void> {
     const userName = typeof p.name === 'string' ? p.name.trim() : '';
     const userMobile = typeof p.mobile === 'string' ? p.mobile.replace(/\D/g, '') : '';
     const mpin = typeof body.mpin === 'string' ? body.mpin.trim() : null;
+    const rawBaseWalletBalance = body.baseWalletBalance;
+    const baseWalletBalance =
+      typeof rawBaseWalletBalance === 'number' && Number.isFinite(rawBaseWalletBalance)
+        ? rawBaseWalletBalance
+        : null;
 
     const saved = mpinDb.saveUserSnapshot({
       userKey: req.authUserKey ?? '',
@@ -282,11 +294,13 @@ async function startServer(): Promise<void> {
       userMobile,
       mpin,
       snapshot: snapObj,
+      baseWalletBalance,
     });
 
     res.json({
       ok: true,
       updatedAt: saved.updatedAt,
+      snapshot: saved.snapshot,
     });
   });
 
@@ -294,11 +308,13 @@ async function startServer(): Promise<void> {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const mpin = typeof body.mpin === 'string' ? body.mpin : '';
     const status = mpinDb.checkActiveMpinStatus(mpin);
+    const clearedAllAt = mpinDb.getClearedAllAt();
     if (!status.allowed) {
       res.status(403).json({
         ok: false,
         allowed: false,
         status: status.status,
+        clearedAllAt,
         error: status.reason || 'MPIN access disabled.',
       });
       return;
@@ -307,6 +323,7 @@ async function startServer(): Promise<void> {
       ok: true,
       allowed: true,
       status: status.status,
+      clearedAllAt,
       error: null,
     });
   });
@@ -454,6 +471,15 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.get('/api/admin/mpins/export-compact', requireAdminAuth, (_req: Request, res: Response) => {
+    const items = mpinDb.exportCompactPool();
+    res.json({
+      ok: true,
+      total: items.length,
+      items,
+    });
+  });
+
   app.post('/api/admin/mpins/import', requireAdminAuth, (req: Request, res: Response) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const items = body.items;
@@ -461,8 +487,8 @@ async function startServer(): Promise<void> {
       res.status(400).json({ ok: false, error: 'items array is required.' });
       return;
     }
-    if (items.length > 5000) {
-      res.status(400).json({ ok: false, error: 'Import batch cannot exceed 5,000 MPINs per request.' });
+    if (items.length > 25000) {
+      res.status(400).json({ ok: false, error: 'Import batch cannot exceed 25,000 MPINs per request.' });
       return;
     }
     const result = mpinDb.importCloudMpins(
@@ -556,6 +582,45 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, ...data });
   });
 
+  app.post('/api/admin/users/:userKey/wallet', requireAdminAuth, (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const mode = body.mode;
+    const amount = Number(body.amount);
+    const mpin = typeof body.mpin === 'string' ? body.mpin : undefined;
+    const note = typeof body.note === 'string' ? body.note : undefined;
+    const txId = typeof body.txId === 'string' ? body.txId : undefined;
+    const nowIsoRaw = typeof body.nowIso === 'string' && !Number.isNaN(Date.parse(body.nowIso)) ? body.nowIso : undefined;
+
+    if (mode !== 'set' && mode !== 'add') {
+      res.status(400).json({ ok: false, error: 'Mode must be "set" or "add".' });
+      return;
+    }
+
+    const result = mpinDb.adminAdjustUserWallet({
+      userKey: decodeURIComponent(String(req.params.userKey ?? '')),
+      mpin,
+      mode,
+      amount,
+      note,
+      nowIso: nowIsoRaw,
+      txId,
+    });
+
+    if (!result.ok) {
+      res.status(result.statusCode).json({ ok: false, error: result.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      previousBalance: result.previousBalance,
+      newBalance: result.newBalance,
+      adminWalletUpdatedAt: result.adminWalletUpdatedAt,
+      txId: result.txId,
+      userAccount: result.userAccount,
+    });
+  });
+
   app.get('/api/admin/logs', requireAdminAuth, (req: Request, res: Response) => {
     const q = typeof req.query.q === 'string' ? req.query.q : undefined;
     const outcome = typeof req.query.outcome === 'string' ? req.query.outcome : undefined;
@@ -601,11 +666,11 @@ async function startServer(): Promise<void> {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const disableHmr = isHmrDisabledEnv(process.env.DISABLE_HMR);
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: {
-        middlewareMode: process.env.DISABLE_HMR === 'true' ? true : { server: httpServer },
-      },
+      plugins: disableHmr ? [createDisableHmrClientPlugin()] : [],
+      server: buildViteMiddlewareServerOptions({ httpServer, disableHmr }),
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -616,6 +681,30 @@ async function startServer(): Promise<void> {
     console.log(`RailOne server running at http://localhost:${PORT}`);
     console.log(`Network / LAN bind: http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const shutdownGracefully = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      mpinDb.close();
+    } catch {
+      // ignore close errors during exit
+    }
+    try {
+      httpServer.close(() => {
+        process.exit(0);
+      });
+      httpServer.closeAllConnections?.();
+    } catch {
+      process.exit(0);
+    }
+    setTimeout(() => process.exit(0), 500).unref();
+  };
+
+  process.on('SIGINT', shutdownGracefully);
+  process.on('SIGTERM', shutdownGracefully);
+  process.on('SIGHUP', shutdownGracefully);
 }
 
 void startServer();

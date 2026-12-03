@@ -1,23 +1,14 @@
 import { useState } from 'react';
-import { Cloud, LogOut } from 'lucide-react';
-import type { User } from 'firebase/auth';
 import { FREIGHT_ZONE_DATA, MONTHLY_TONNAGE_DATA } from '../data/railData';
-import { formatFirebaseAuthError, type FirestoreConnectionStatus } from '../lib/firebase';
 import type { ActiveScreen, LanguageCode, UserProfile } from '../types/rail';
 
 interface MenuViewProps {
   profile: UserProfile;
   language: LanguageCode;
-  firebaseUser?: User | null;
-  firestoreStatus?: FirestoreConnectionStatus;
-  onConnectFirebase?: () => Promise<void>;
-  onDisconnectFirebase?: () => Promise<void>;
   onChangeLanguage: (lang: LanguageCode) => void;
   onNavigate: (screen: ActiveScreen) => void;
   onOpenAuthModal: () => void;
   onLogout?: () => void;
-  onOpenAdminPanel?: () => void;
-  onAddWalletMoney?: (amount: number) => void;
   onClose?: () => void;
   showPerformanceOnly?: boolean;
   onBackFromPerf?: () => void;
@@ -170,32 +161,12 @@ function DrawerRowIcon({
 
 export function MenuView({
   profile,
-  firebaseUser = null,
-  firestoreStatus = 'connected',
-  onConnectFirebase,
-  onDisconnectFirebase,
   onLogout,
-  onOpenAdminPanel,
   onClose,
   showPerformanceOnly = false,
   onBackFromPerf,
 }: MenuViewProps) {
-  const [connectingFirebase, setConnectingFirebase] = useState(false);
-  const [firebaseError, setFirebaseError] = useState<string | null>(null);
   const [showAboutPage, setShowAboutPage] = useState(false);
-
-  const handleConnectClick = async () => {
-    if (!onConnectFirebase || connectingFirebase) return;
-    setConnectingFirebase(true);
-    setFirebaseError(null);
-    try {
-      await onConnectFirebase();
-    } catch (err) {
-      setFirebaseError(formatFirebaseAuthError(err));
-    } finally {
-      setConnectingFirebase(false);
-    }
-  };
 
   if (showPerformanceOnly) {
     return (
@@ -495,9 +466,16 @@ export function MenuView({
             </div>
           </div>
 
-          <div className="rounded-full bg-[#0066FF] hover:bg-[#0052CC] text-white px-4 py-2.5 text-[13.5px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-default select-none">
+          <button
+            type="button"
+            disabled
+            aria-disabled="true"
+            aria-label="Add Money disabled (Admin only)"
+            title="Only Admin can add or set R-Wallet balance"
+            className="rounded-full bg-slate-100 text-slate-400 border border-slate-200 px-3.5 py-2 text-[13px] font-medium whitespace-nowrap shrink-0 cursor-not-allowed select-none opacity-75"
+          >
             Add Money
-          </div>
+          </button>
         </div>
 
         {/* Menu List (text items are hover-only with click events disabled) */}
@@ -527,77 +505,6 @@ export function MenuView({
           </div>
 
           <div className="border-t border-slate-200 my-5" />
-
-          {onConnectFirebase && (
-            <div className="mb-3 rounded-xl border border-[#D4E6FA] bg-[#F4F9FF] p-3 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0E1E5B]">
-                  <Cloud className="h-3.5 w-3.5 text-[#0B63E5]" />
-                  <span>Firebase Firestore</span>
-                </div>
-                <span
-                  className={`text-[10.5px] font-semibold ${
-                    firebaseUser
-                      ? 'text-emerald-700'
-                      : firestoreStatus === 'offline'
-                        ? 'text-rose-700'
-                        : 'text-[#0B63E5]'
-                  }`}
-                >
-                  {firebaseUser
-                    ? 'Synced'
-                    : firestoreStatus === 'connected'
-                      ? 'Ready'
-                      : firestoreStatus === 'checking'
-                        ? 'Checking...'
-                        : 'Offline'}
-                </span>
-              </div>
-              {firebaseUser ? (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-slate-600 truncate">{firebaseUser.email}</span>
-                  {onDisconnectFirebase && (
-                    <button
-                      type="button"
-                      onClick={() => void onDisconnectFirebase()}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-rose-600 shrink-0"
-                    >
-                      <LogOut className="h-3 w-3" />
-                      Disconnect
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleConnectClick()}
-                  disabled={connectingFirebase}
-                  className="w-full min-h-[34px] rounded-lg bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-xs font-semibold transition-colors"
-                >
-                  {connectingFirebase ? 'Connecting...' : 'Connect Firebase (Google)'}
-                </button>
-              )}
-              {firebaseError && (
-                <p role="alert" className="text-[11px] font-medium text-rose-700 leading-snug">
-                  {firebaseError}
-                </p>
-              )}
-            </div>
-          )}
-
-          {onOpenAdminPanel && (
-            <button
-              type="button"
-              onClick={() => {
-                onClose?.();
-                onOpenAdminPanel();
-              }}
-              className="w-full flex items-center gap-4 text-left text-[15.5px] font-medium text-[#0B63E5] hover:bg-[#F5F7FF] rounded-xl px-2.5 -mx-2.5 py-2 mb-1 transition-colors cursor-pointer select-none"
-            >
-              <DrawerRowIcon kind="services" />
-              <span>Web Admin Panel</span>
-            </button>
-          )}
 
           <button
             type="button"

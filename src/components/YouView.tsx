@@ -24,7 +24,7 @@ interface YouViewProps {
   savedPassengers: SavedPassenger[];
   walletTransactions: WalletTransaction[];
   onUpdateProfile: (next: UserProfile) => void;
-  onAddWalletMoney: (amount: number) => void;
+  onRefreshWallet?: () => Promise<void> | void;
   onSavePassenger: (pax: SavedPassenger) => void;
   onDeletePassenger: (id: string) => void;
   onOpenAuthModal: () => void;
@@ -154,6 +154,7 @@ export function YouView({
   savedPassengers,
   walletTransactions,
   onUpdateProfile,
+  onRefreshWallet,
   onSavePassenger,
   onDeletePassenger,
   onBackToHome,
@@ -201,9 +202,13 @@ export function YouView({
     setShowPaxModal(null);
   };
 
-  const handleRefreshWallet = () => {
+  const handleRefreshWallet = async () => {
     setWalletRefreshing(true);
-    setTimeout(() => setWalletRefreshing(false), 450);
+    try {
+      await onRefreshWallet?.();
+    } finally {
+      setTimeout(() => setWalletRefreshing(false), 350);
+    }
   };
 
   return (
@@ -277,9 +282,16 @@ export function YouView({
                   strokeWidth={2}
                 />
               </button>
-              <div className="min-h-[38px] px-6 rounded-full bg-[#0066FF] hover:bg-[#0052CC] text-white text-[14px] font-medium transition-colors flex items-center justify-center cursor-default select-none">
+              <button
+                type="button"
+                disabled
+                aria-disabled="true"
+                aria-label="Add Money disabled (Admin only)"
+                title="Only Admin can add or set R-Wallet balance"
+                className="min-h-[38px] px-5 rounded-full bg-slate-100 text-slate-400 border border-slate-200 text-[14px] font-medium cursor-not-allowed select-none flex items-center justify-center opacity-75"
+              >
                 Add
-              </div>
+              </button>
             </div>
           </div>
         </section>

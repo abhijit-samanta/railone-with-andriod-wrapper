@@ -37,6 +37,24 @@ export function isApkMode(): boolean {
   });
 }
 
+export interface AdminUrlCheckInput extends RuntimePlatformInput {
+  pathname?: string;
+  search?: string;
+}
+
+export function shouldShowAdminFromUrl(input: AdminUrlCheckInput): boolean {
+  if (shouldUseApkMode(input)) return false;
+  if (shouldUseWebAdminMode(input)) return true;
+  const cleanPath = (input.pathname ?? '').replace(/\/+$/, '');
+  if (cleanPath === '/admin') return true;
+  try {
+    const params = new URLSearchParams(input.search ?? '');
+    return params.get('admin') === '1';
+  } catch {
+    return false;
+  }
+}
+
 export function isWebAdminMode(): boolean {
   return shouldUseWebAdminMode({
     viteAppMode: import.meta.env.VITE_APP_MODE as string | undefined,

@@ -1,8 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MpinDatabase,
   ONE_LAKH,
+  enforceUserSnapshotWalletPolicy,
   generateUniqueMpins,
   isMixedCaseAlphanumericMpin,
   signAuthToken,
@@ -571,4 +575,461 @@ test('listUserAccounts and getMpinDetail expose complete user history by MPIN an
     db.close();
   }
 });
+
+test('adminAdjustUserWallet sets/adds wallet balance and blocks non-admin client inflation', () => {
+  const db = new MpinDatabase(':memory:');
+  try {
+    const batch = db.generateBatch(3);
+    const pin = batch.sampleMpins[0];
+
+    const login = db.verifyUserMpin({
+      mpin: pin,
+      userName: 'Riya Chatterjee',
+      userMobile: '9876509876',
+      userKey: 'user_9876509876',
+      deviceId: 'RO-AND-RIYA1',
+      deviceType: 'Android',
+      loginIp: '10.0.0.5',
+    });
+    assert.equal(login.ok, true);
+
+    db.ensureUserAccountInitialized({
+      userKey: 'user_9876509876',
+      userName: 'Riya Chatterjee',
+      userMobile: '9876509876',
+      mpin: pin,
+    });
+
+    // 1. User spends ₹101 on a ticket (5001 -> 4900) - allowed
+    db.saveUserSnapshot({
+      userKey: 'user_9876509876',
+      userName: 'Riya Chatterjee',
+      userMobile: '9876509876',
+      mpin: pin,
+      snapshot: {
+        profile: { name: 'Riya Chatterjee', mobile: '9876509876', rWalletBalance: 4900 },
+        bookings: [{ id: 'bk-1', status: 'Confirmed', fare: 101 }],
+        walletTransactions: [],
+        savedPassengers: [],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+    assert.equal(
+      (db.getUserAccount('user_9876509876')?.snapshot?.profile as { rWalletBalance?: number })
+        ?.rWalletBalance,
+      4900
+    );
+
+    // 2. Malicious user tries to inflate wallet balance via saveUserSnapshot (4900 -> 99999) -> clamped back to 4900
+    db.saveUserSnapshot({
+      userKey: 'user_9876509876',
+      userName: 'Riya Chatterjee',
+      userMobile: '9876509876',
+      mpin: pin,
+      snapshot: {
+        profile: { name: 'Riya Chatterjee', mobile: '9876509876', rWalletBalance: 99999 },
+        bookings: [{ id: 'bk-1', status: 'Confirmed', fare: 101 }],
+        walletTransactions: [],
+        savedPassengers: [],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+    assert.equal(
+      (db.getUserAccount('user_9876509876')?.snapshot?.profile as { rWalletBalance?: number })
+        ?.rWalletBalance,
+      4900
+    );
+
+    // 3. Legitimate ticket cancellation refund (4900 -> 5001) - allowed
+    db.saveUserSnapshot({
+      userKey: 'user_9876509876',
+      userName: 'Riya Chatterjee',
+      userMobile: '9876509876',
+      mpin: pin,
+      snapshot: {
+        profile: { name: 'Riya Chatterjee', mobile: '9876509876', rWalletBalance: 5001 },
+        bookings: [{ id: 'bk-1', status: 'Cancelled', fare: 101, refundAmount: 101 }],
+        walletTransactions: [],
+        savedPassengers: [],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+    assert.equal(
+      (db.getUserAccount('user_9876509876')?.snapshot?.profile as { rWalletBalance?: number })
+        ?.rWalletBalance,
+      5001
+    );
+
+    // 4. Admin adds ₹2,500 -> balance becomes ₹7,501 and records Admin transaction
+    const addRes = db.adminAdjustUserWallet({
+      userKey: 'user_9876509876',
+      mode: 'add',
+      amount: 2500,
+      note: 'Promotional Admin Credit',
+    });
+    assert.equal(addRes.ok, true);
+    assert.equal(addRes.previousBalance, 5001);
+    assert.equal(addRes.newBalance, 7501);
+    assert.equal(addRes.userAccount?.rWalletBalance, 7501);
+    assert.equal(addRes.userAccount?.recentWalletTransactions[0]?.title, 'Promotional Admin Credit');
+    assert.equal(addRes.userAccount?.recentWalletTransactions[0]?.type, 'credit');
+
+    // 5. Admin sets exact balance to ₹12,000 -> records Admin update
+    const setRes = db.adminAdjustUserWallet({
+      userKey: 'user_9876509876',
+      mode: 'set',
+      amount: 12000,
+    });
+    assert.equal(setRes.ok, true);
+    assert.equal(setRes.previousBalance, 7501);
+    assert.equal(setRes.newBalance, 12000);
+
+    // 6. Invalid amount or missing user rejected cleanly
+    const badAdd = db.adminAdjustUserWallet({
+      userKey: 'user_9876509876',
+      mode: 'add',
+      amount: 0,
+    });
+    assert.equal(badAdd.ok, false);
+    assert.equal(badAdd.statusCode, 400);
+
+    const missingUser = db.adminAdjustUserWallet({
+      userKey: 'non_existent_user',
+      mode: 'set',
+      amount: 1000,
+    });
+    assert.equal(missingUser.ok, false);
+    assert.equal(missingUser.statusCode, 404);
+
+    // 7. Pure helper sanity check on brand-new snapshot inflation
+    const clampedNew = enforceUserSnapshotWalletPolicy(null, {
+      profile: { name: 'Hack', rWalletBalance: 88888 },
+    });
+    assert.equal((clampedNew.profile as { rWalletBalance?: number }).rWalletBalance, 5001);
+  } finally {
+    db.close();
+  }
+});
+
+test('saveUserSnapshot with baseWalletBalance preserves intervening Admin wallet updates and blocks inflation', () => {
+  const db = new MpinDatabase(':memory:');
+  try {
+    const batch = db.generateBatch(3);
+    const pin = batch.sampleMpins[0];
+
+    const login = db.verifyUserMpin({
+      mpin: pin,
+      userName: 'Kabir Sen',
+      userMobile: '9876501122',
+      userKey: 'user_9876501122',
+      deviceId: 'RO-AND-KABIR1',
+      deviceType: 'Android',
+      loginIp: '10.0.0.8',
+    });
+    assert.equal(login.ok, true);
+
+    db.ensureUserAccountInitialized({
+      userKey: 'user_9876501122',
+      userName: 'Kabir Sen',
+      userMobile: '9876501122',
+      mpin: pin,
+    });
+
+    // Admin updates user wallet from default 5001 -> 10000 while user still had 5001 cached locally
+    const adminRes = db.adminAdjustUserWallet({
+      userKey: 'user_9876501122',
+      mode: 'set',
+      amount: 10000,
+      note: 'Admin Bonus Credit',
+    });
+    assert.equal(adminRes.ok, true);
+    assert.equal(adminRes.newBalance, 10000);
+
+    // Case A: Stale client reloads and sends old cached balance 5001 with baseWalletBalance: 5001 (delta 0)
+    // Server must preserve Admin's 10000 balance AND keep Admin Adjustment passbook transaction
+    const staleSync = db.saveUserSnapshot({
+      userKey: 'user_9876501122',
+      userName: 'Kabir Sen',
+      userMobile: '9876501122',
+      mpin: pin,
+      baseWalletBalance: 5001,
+      snapshot: {
+        profile: { name: 'Kabir Sen', mobile: '9876501122', rWalletBalance: 5001 },
+        bookings: [],
+        walletTransactions: [],
+        savedPassengers: [],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+    assert.equal(
+      (staleSync.snapshot.profile as { rWalletBalance?: number })?.rWalletBalance,
+      10000
+    );
+    assert.equal(
+      Array.isArray(staleSync.snapshot.walletTransactions) &&
+        staleSync.snapshot.walletTransactions.some(
+          (tx) =>
+            tx &&
+            typeof tx === 'object' &&
+            (tx as { category?: string }).category === 'Admin Adjustment'
+        ),
+      true
+    );
+
+    // Case B: User with stale baseWalletBalance: 5001 spends ₹100 (sends 4901) -> server applies -100 to 10000 = 9900
+    const spendSync = db.saveUserSnapshot({
+      userKey: 'user_9876501122',
+      userName: 'Kabir Sen',
+      userMobile: '9876501122',
+      mpin: pin,
+      baseWalletBalance: 5001,
+      snapshot: {
+        profile: { name: 'Kabir Sen', mobile: '9876501122', rWalletBalance: 4901 },
+        bookings: [{ id: 'bk-spend-1', status: 'Confirmed', fare: 100 }],
+        walletTransactions: [
+          { id: 'wt-spend-1', title: 'Ticket Purchase', amount: 100, type: 'debit' },
+        ],
+        savedPassengers: [],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+    assert.equal(
+      (spendSync.snapshot.profile as { rWalletBalance?: number })?.rWalletBalance,
+      9900
+    );
+
+    // Case C: Malicious client sends baseWalletBalance: 0 and rWalletBalance: 50000 -> delta clamped to 0 -> stays 9900
+    const hackSync = db.saveUserSnapshot({
+      userKey: 'user_9876501122',
+      userName: 'Kabir Sen',
+      userMobile: '9876501122',
+      mpin: pin,
+      baseWalletBalance: 0,
+      snapshot: {
+        profile: { name: 'Kabir Sen', mobile: '9876501122', rWalletBalance: 50000 },
+        bookings: [{ id: 'bk-spend-1', status: 'Confirmed', fare: 100 }],
+        walletTransactions: [],
+        savedPassengers: [],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+    assert.equal(
+      (hackSync.snapshot.profile as { rWalletBalance?: number })?.rWalletBalance,
+      9900
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test('SQLite file persistence preserves MPINs, admin PIN, blocked states, logs, and user wallets across close and reopen', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'railone-mpin-persist-'));
+  const dbFile = path.join(tmpDir, 'railone_mpin.db');
+  try {
+    const db1 = new MpinDatabase(dbFile);
+    let activePin = '';
+    let blockedPin = '';
+    try {
+      const claim = db1.claimFirstRunAdminMpin('Ad9Km2', '');
+      assert.equal(claim.ok, true);
+      const batch = db1.generateBatch(25, { nowIso: '2026-12-01T10:00:00.000Z' });
+      assert.equal(batch.generatedCount, 25);
+      activePin = batch.sampleMpins[0];
+      blockedPin = batch.sampleMpins[1];
+
+      const verifyRes = db1.verifyUserMpin({
+        mpin: activePin,
+        deviceId: 'DEV-AND-PERSIST-1',
+        deviceType: 'Android',
+        loginIp: '127.0.0.1',
+        userName: 'Suman Das',
+        userMobile: '9876500099',
+        userKey: 'user_9876500099',
+        nowIso: '2026-12-01T10:05:00.000Z',
+      });
+      assert.equal(verifyRes.ok, true);
+
+      db1.ensureUserAccountInitialized({
+        userKey: 'user_9876500099',
+        userName: 'Suman Das',
+        userMobile: '9876500099',
+        mpin: activePin,
+      });
+      db1.adminAdjustUserWallet({
+        userKey: 'user_9876500099',
+        mpin: activePin,
+        mode: 'set',
+        amount: 8500,
+      });
+      db1.updateMpinControl(blockedPin, 'block');
+    } finally {
+      db1.close();
+    }
+
+    // Reopen fresh instance pointing at the same SQLite database file
+    const db2 = new MpinDatabase(dbFile);
+    try {
+      assert.equal(db2.getAdminAuthMode(''), 'claimed');
+      assert.equal(db2.verifyAdminPasscode('Ad9Km2', ''), true);
+
+      const stats = db2.getStats();
+      assert.equal(stats.totalGenerated, 25);
+      assert.equal(stats.usedCount, 1);
+      assert.equal(stats.blockedCount, 1);
+      assert.equal(stats.activeCount, 23);
+
+      const activeDetail = db2.getMpinDetail(activePin);
+      assert.equal(activeDetail.record?.status, 'Used');
+      assert.equal(activeDetail.record?.boundUserName, 'Suman Das');
+      assert.equal(activeDetail.userAccount?.rWalletBalance, 8500);
+      assert.equal(activeDetail.logs.length, 1);
+
+      const blockedDetail = db2.getMpinDetail(blockedPin);
+      assert.equal(blockedDetail.record?.status, 'Blocked');
+    } finally {
+      db2.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('exportCompactPool exports all generated MPINs in serial order and clearMpins("all") records clearedAllAt timestamp', () => {
+  const db = new MpinDatabase(':memory:');
+  try {
+    assert.equal(db.getClearedAllAt(), null);
+
+    const batch = db.generateBatch(50, { nowIso: '2026-12-01T11:00:00.000Z' });
+    const pin = batch.sampleMpins[0];
+    db.verifyUserMpin({
+      mpin: pin,
+      userName: 'Test Traveller',
+      userMobile: '9876543211',
+      userKey: 'user_9876543211',
+      deviceId: 'DEV-EXPORT-1',
+      deviceType: 'Android',
+      loginIp: '127.0.0.1',
+    });
+
+    const exported = db.exportCompactPool();
+    assert.equal(exported.length, 50);
+    assert.equal(exported[0].serialNumber, 1);
+    assert.equal(exported[49].serialNumber, 50);
+    assert.equal(exported[0].mpin, pin);
+    assert.equal(exported[0].status, 'Used');
+    assert.equal(exported[0].boundUserKey, 'user_9876543211');
+    assert.equal(exported[1].status, 'Active');
+
+    // Partial clear does not set clearedAllAt
+    db.clearMpins('used-blocked-expired');
+    assert.equal(db.getClearedAllAt(), null);
+
+    // Full clear records an ISO timestamp
+    db.clearMpins('all');
+    const clearedAt = db.getClearedAllAt();
+    assert.equal(typeof clearedAt, 'string');
+    assert.equal(Number.isFinite(Date.parse(clearedAt ?? '')), true);
+  } finally {
+    db.close();
+  }
+});
+
+test('adminAdjustUserWallet stamps adminWalletUpdatedAt and strips spoofed client timestamps', () => {
+  const db = new MpinDatabase(':memory:');
+  try {
+    const batch = db.generateBatch(2);
+    const pin = batch.sampleMpins[0];
+    db.verifyUserMpin({
+      mpin: pin,
+      userName: 'test1',
+      userMobile: '9988776655',
+      userKey: 'user_9988776655',
+      deviceId: 'DEV-WAL-1',
+      deviceType: 'Android',
+      loginIp: '127.0.0.1',
+    });
+    db.ensureUserAccountInitialized({
+      userKey: 'user_9988776655',
+      userName: 'test1',
+      userMobile: '9988776655',
+      mpin: pin,
+    });
+
+    // Non-admin client cannot forge adminWalletUpdatedAt
+    const spoofed = db.saveUserSnapshot({
+      userKey: 'user_9988776655',
+      userName: 'test1',
+      userMobile: '9988776655',
+      mpin: pin,
+      snapshot: {
+        profile: {
+          name: 'test1',
+          mobile: '9988776655',
+          rWalletBalance: 4962.2,
+          adminWalletUpdatedAt: '2099-01-01T00:00:00.000Z',
+        },
+        bookings: [],
+        walletTransactions: [],
+        savedPassengers: [],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+    assert.equal(
+      (spoofed.snapshot.profile as { adminWalletUpdatedAt?: string }).adminWalletUpdatedAt,
+      undefined
+    );
+
+    const adjIso = '2026-12-01T17:23:01.000Z';
+    const adj = db.adminAdjustUserWallet({
+      userKey: 'user_9988776655',
+      mode: 'add',
+      amount: 2100,
+      nowIso: adjIso,
+      txId: 'wt-adm-1796145781000-test',
+    });
+    assert.equal(adj.ok, true);
+    assert.equal(adj.newBalance, 7062.2);
+    assert.equal(adj.adminWalletUpdatedAt, adjIso);
+    assert.equal(adj.txId, 'wt-adm-1796145781000-test');
+
+    // Subsequent stale client save must preserve Admin balance AND Admin timestamp
+    const afterClientSave = db.saveUserSnapshot({
+      userKey: 'user_9988776655',
+      userName: 'test1',
+      userMobile: '9988776655',
+      mpin: pin,
+      baseWalletBalance: 4962.2,
+      snapshot: {
+        profile: {
+          name: 'test1',
+          mobile: '9988776655',
+          rWalletBalance: 4962.2,
+        },
+        bookings: [],
+        walletTransactions: [],
+        savedPassengers: [],
+        complaints: [],
+        feedbacks: [],
+      },
+    });
+    const prof = afterClientSave.snapshot.profile as {
+      rWalletBalance?: number;
+      adminWalletUpdatedAt?: string;
+    };
+    assert.equal(prof.rWalletBalance, 7062.2);
+    assert.equal(prof.adminWalletUpdatedAt, adjIso);
+  } finally {
+    db.close();
+  }
+});
+
+
+
 

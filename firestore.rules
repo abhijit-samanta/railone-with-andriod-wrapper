@@ -27,7 +27,7 @@ service cloud.firestore {
     }
 
     function isOwner(userId) {
-      return isVerifiedUser() && request.auth.uid == userId;
+      return isSignedIn() && request.auth.uid == userId;
     }
 
     function isValidId(id) {
@@ -38,11 +38,29 @@ service cloud.firestore {
       return code is string && code.size() == 6 && code.matches('^[A-Za-z0-9]{6}$');
     }
 
+    function isValidBucketId(id) {
+      return id is string && id.size() == 2 && id.matches('^[0-9a-f]{2}$');
+    }
+
     function isAdmin() {
       return isVerifiedUser() && (
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        request.auth.token.email == 'indsamantaabhijit3691@gmail.com'
+        ('email' in request.auth.token &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'indsamantaabhijit3691@gmail.com')
       );
+    }
+
+    function isValidBucketTokenForCode(mpin, data) {
+      let h = hashing.sha256(mpin).toHexString().lower();
+      let bucketId = h[0:2];
+      let hashKey = h[0:20];
+      let expectedVal = string(data.serialNumber) + '|' + data.batchId + '|' + data.expiresAt + '|' + (data.deviceLocked ? '1' : '0');
+      let bucketPath = /databases/$(database)/documents/mpinBuckets/$(bucketId);
+      return h.size() == 64 &&
+        exists(bucketPath) &&
+        hashKey in get(bucketPath).data.tokens &&
+        get(bucketPath).data.tokens[hashKey] == expectedVal;
     }
 
     // -------------------------------------------------------------------------
@@ -58,11 +76,36 @@ service cloud.firestore {
 
     function isValidAdminConfig(data) {
       return data.keys().hasAll(['enforceDeviceLock', 'lastBatchId', 'lastSerialNumber', 'lastGeneratedAt', 'updatedAt']) &&
-        data.keys().hasOnly(['enforceDeviceLock', 'lastBatchId', 'lastSerialNumber', 'lastGeneratedAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'enforceDeviceLock', 'lastBatchId', 'lastSerialNumber', 'lastGeneratedAt',
+          'shardCount', 'totalPoolCount', 'clearedAllAt', 'updatedAt'
+        ]) &&
         data.enforceDeviceLock is bool &&
         data.lastBatchId is string && data.lastBatchId.size() <= 64 &&
         data.lastSerialNumber is int && data.lastSerialNumber >= 0 &&
         data.lastGeneratedAt is string && data.lastGeneratedAt.size() <= 40 &&
+        (!('shardCount' in data) || (data.shardCount is int && data.shardCount >= 0)) &&
+        (!('totalPoolCount' in data) || (data.totalPoolCount is int && data.totalPoolCount >= 0)) &&
+        (!('clearedAllAt' in data) || (data.clearedAllAt is string && data.clearedAllAt.size() <= 40)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMpinShard(data) {
+      return data.keys().hasAll(['shardId', 'batchId', 'entries', 'entryCount', 'updatedAt']) &&
+        data.keys().hasOnly(['shardId', 'batchId', 'entries', 'entryCount', 'updatedAt']) &&
+        isValidId(data.shardId) &&
+        data.batchId is string && data.batchId.size() > 0 && data.batchId.size() <= 64 &&
+        data.entries is list && data.entries.size() <= 1000 &&
+        (data.entries.size() == 0 || data.entries[0] is string) &&
+        data.entryCount is int && data.entryCount >= 0 && data.entryCount <= 1000 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMpinBucket(data) {
+      return data.keys().hasAll(['bucketId', 'tokens', 'updatedAt']) &&
+        data.keys().hasOnly(['bucketId', 'tokens', 'updatedAt']) &&
+        isValidBucketId(data.bucketId) &&
+        data.tokens is map && data.tokens.size() <= 2000 &&
         data.updatedAt is timestamp;
     }
 
@@ -73,7 +116,7 @@ service cloud.firestore {
           'generatedAt', 'expiresAt', 'firstLoginAt', 'lastLoginAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'mpin', 'serialNumber', 'batchId', 'status', 'ownerUid',
+          'mpin', 'serialNumber', 'batchId', 'status', 'ownerUid', 'identityHash',
           'deviceId', 'deviceLocked', 'totalLoginCount', 'failedAttempts',
           'generatedAt', 'expiresAt', 'firstLoginAt', 'lastLoginAt', 'updatedAt'
         ]) &&
@@ -82,6 +125,7 @@ service cloud.firestore {
         data.batchId is string && data.batchId.size() > 0 && data.batchId.size() <= 64 &&
         data.status in ['Active', 'Used', 'Blocked', 'Expired'] &&
         data.ownerUid is string && data.ownerUid.size() <= 128 &&
+        (!('identityHash' in data) || (data.identityHash is string && data.identityHash.size() <= 64)) &&
         data.deviceId is string && data.deviceId.size() <= 128 &&
         data.deviceLocked is bool &&
         data.totalLoginCount is int && data.totalLoginCount >= 0 &&
@@ -196,40 +240,70 @@ service cloud.firestore {
     }
 
     match /adminConfig/{configId} {
-      allow get: if isAdmin() && isValidId(configId);
+      allow get: if isAdmin() || (isSignedIn() && configId == 'global');
       allow list: if false;
       allow create: if isAdmin() && isValidId(configId) && isValidAdminConfig(incoming()) &&
         incoming().updatedAt == request.time;
       allow update: if isAdmin() && isValidId(configId) && isValidAdminConfig(incoming()) &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'enforceDeviceLock', 'lastBatchId', 'lastSerialNumber', 'lastGeneratedAt', 'updatedAt'
+          'enforceDeviceLock', 'lastBatchId', 'lastSerialNumber', 'lastGeneratedAt',
+          'shardCount', 'totalPoolCount', 'clearedAllAt', 'updatedAt'
         ]);
       allow delete: if false;
     }
 
-    match /mpinCodes/{mpin} {
-      // Non-admins can only read non-existent probes, unclaimed codes by exact 6-char ID, or codes they own
-      allow get: if isAdmin() || (
-        isVerifiedUser() && isValidMpinCode(mpin) &&
-        (resource == null || existing().ownerUid == '' || existing().ownerUid == request.auth.uid)
-      );
+    match /mpinShards/{shardId} {
+      allow get: if isAdmin() && isValidId(shardId);
       allow list: if isAdmin();
-      allow create: if isAdmin() && isValidMpinCode(mpin) && isValidMpinCodeDoc(incoming()) &&
+      allow create: if isAdmin() && isValidId(shardId) && isValidMpinShard(incoming()) &&
+        incoming().shardId == shardId && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(shardId) && isValidMpinShard(incoming()) &&
+        incoming().shardId == existing().shardId && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['batchId', 'entries', 'entryCount', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(shardId);
+    }
+
+    match /mpinBuckets/{bucketId} {
+      allow get: if isAdmin() || (isSignedIn() && isValidBucketId(bucketId));
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidBucketId(bucketId) && isValidMpinBucket(incoming()) &&
+        incoming().bucketId == bucketId && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidBucketId(bucketId) && isValidMpinBucket(incoming()) &&
+        incoming().bucketId == existing().bucketId && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['bucketId', 'tokens', 'updatedAt']);
+      allow delete: if isAdmin() && isValidBucketId(bucketId);
+    }
+
+    match /mpinCodes/{mpin} {
+      // PII-free MPIN status check (exact 6-char ID lookup only; never listable by users)
+      allow get: if isAdmin() || (isSignedIn() && isValidMpinCode(mpin));
+      allow list: if isAdmin();
+      allow create: if isValidMpinCode(mpin) && isValidMpinCodeDoc(incoming()) &&
         incoming().mpin == mpin &&
-        incoming().ownerUid == '' &&
-        incoming().totalLoginCount == 0 &&
-        incoming().failedAttempts == 0 &&
         incoming().generatedAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidMpinCode(mpin) && isValidMpinCodeDoc(incoming()) &&
+        incoming().updatedAt == request.time && (
+          (isAdmin() &&
+            incoming().ownerUid == '' &&
+            incoming().totalLoginCount == 0 &&
+            incoming().failedAttempts == 0) ||
+          (isSignedIn() &&
+            incoming().status == 'Used' &&
+            incoming().ownerUid == request.auth.uid &&
+            incoming().totalLoginCount == 1 &&
+            incoming().failedAttempts == 0 &&
+            'identityHash' in incoming() && incoming().identityHash.size() == 64 &&
+            isValidBucketTokenForCode(mpin, incoming()) &&
+            existsAfter(/databases/$(database)/documents/mpinClaims/$(mpin)))
+        );
+      allow update: if isSignedIn() && isValidMpinCode(mpin) && isValidMpinCodeDoc(incoming()) &&
         incoming().mpin == existing().mpin &&
         incoming().serialNumber == existing().serialNumber &&
         incoming().batchId == existing().batchId &&
         incoming().generatedAt == existing().generatedAt &&
         incoming().updatedAt == request.time && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'deviceId', 'deviceLocked', 'failedAttempts', 'expiresAt', 'ownerUid', 'updatedAt'
+            'status', 'deviceId', 'deviceLocked', 'failedAttempts', 'expiresAt', 'ownerUid', 'identityHash', 'updatedAt'
           ])) ||
           (existing().status == 'Active' && existing().ownerUid == '' &&
             incoming().status == 'Used' &&
@@ -237,7 +311,7 @@ service cloud.firestore {
             incoming().totalLoginCount == existing().totalLoginCount + 1 &&
             incoming().failedAttempts == existing().failedAttempts &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'ownerUid', 'deviceId', 'firstLoginAt', 'lastLoginAt', 'totalLoginCount', 'updatedAt'
+              'status', 'ownerUid', 'identityHash', 'deviceId', 'firstLoginAt', 'lastLoginAt', 'totalLoginCount', 'updatedAt'
             ]) &&
             existsAfter(/databases/$(database)/documents/mpinClaims/$(mpin))
           ) ||
@@ -248,7 +322,20 @@ service cloud.firestore {
             incoming().totalLoginCount == existing().totalLoginCount + 1 &&
             incoming().failedAttempts == existing().failedAttempts &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'deviceId', 'lastLoginAt', 'totalLoginCount', 'updatedAt'
+              'deviceId', 'identityHash', 'lastLoginAt', 'totalLoginCount', 'updatedAt'
+            ])
+          ) ||
+          (existing().status == 'Used' &&
+            'identityHash' in existing() && existing().identityHash.size() == 64 &&
+            incoming().identityHash == existing().identityHash &&
+            (!existing().deviceLocked || existing().deviceId == '' || existing().deviceId == incoming().deviceId) &&
+            incoming().status == 'Used' &&
+            incoming().ownerUid == request.auth.uid &&
+            incoming().firstLoginAt == existing().firstLoginAt &&
+            incoming().totalLoginCount == existing().totalLoginCount + 1 &&
+            incoming().failedAttempts == existing().failedAttempts &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerUid', 'deviceId', 'lastLoginAt', 'totalLoginCount', 'updatedAt'
             ])
           )
         );
@@ -257,11 +344,11 @@ service cloud.firestore {
 
     match /mpinClaims/{mpin} {
       allow get: if isAdmin() || (
-        isVerifiedUser() && isValidMpinCode(mpin) &&
+        isSignedIn() && isValidMpinCode(mpin) &&
         (resource == null || existing().ownerUid == request.auth.uid)
       );
       allow list: if isAdmin();
-      allow create: if isVerifiedUser() && isValidMpinCode(mpin) && isValidMpinClaim(incoming()) &&
+      allow create: if isSignedIn() && isValidMpinCode(mpin) && isValidMpinClaim(incoming()) &&
         incoming().mpin == mpin &&
         incoming().ownerUid == request.auth.uid &&
         incoming().totalLoginCount == 1 &&
@@ -269,21 +356,30 @@ service cloud.firestore {
         incoming().lastLoginAt == request.time &&
         incoming().updatedAt == request.time &&
         getAfter(/databases/$(database)/documents/mpinCodes/$(mpin)).data.ownerUid == request.auth.uid;
-      allow update: if isVerifiedUser() && isValidMpinCode(mpin) && isValidMpinClaim(incoming()) &&
+      allow update: if isSignedIn() && isValidMpinCode(mpin) && isValidMpinClaim(incoming()) &&
         incoming().mpin == existing().mpin &&
         incoming().serialNumber == existing().serialNumber &&
-        incoming().ownerUid == existing().ownerUid &&
         incoming().boundUserKey == existing().boundUserKey &&
         incoming().firstLoginAt == existing().firstLoginAt &&
         incoming().updatedAt == request.time && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'boundUserName', 'boundUserMobile', 'deviceId', 'deviceType', 'updatedAt'
-          ])) ||
+          (isAdmin() &&
+            incoming().ownerUid == existing().ownerUid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'boundUserName', 'boundUserMobile', 'deviceId', 'deviceType', 'updatedAt'
+            ])) ||
           (existing().ownerUid == request.auth.uid &&
+            incoming().ownerUid == existing().ownerUid &&
             incoming().totalLoginCount == existing().totalLoginCount + 1 &&
             incoming().lastLoginAt == request.time &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'deviceId', 'deviceType', 'lastLoginAt', 'totalLoginCount', 'updatedAt'
+            ])) ||
+          (incoming().ownerUid == request.auth.uid &&
+            getAfter(/databases/$(database)/documents/mpinCodes/$(mpin)).data.ownerUid == request.auth.uid &&
+            incoming().totalLoginCount == existing().totalLoginCount + 1 &&
+            incoming().lastLoginAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerUid', 'deviceId', 'deviceType', 'lastLoginAt', 'totalLoginCount', 'updatedAt'
             ]))
         );
       allow delete: if isAdmin() && isValidMpinCode(mpin);
@@ -292,7 +388,7 @@ service cloud.firestore {
     match /loginLogs/{logId} {
       allow get: if isAdmin() && isValidId(logId);
       allow list: if isAdmin();
-      allow create: if isVerifiedUser() && isValidId(logId) && isValidLoginLog(incoming()) &&
+      allow create: if isSignedIn() && isValidId(logId) && isValidLoginLog(incoming()) &&
         incoming().actorUid == request.auth.uid &&
         incoming().attemptedAt == request.time;
       allow update: if false;
@@ -328,20 +424,30 @@ service cloud.firestore {
           isValidUserAccount(incoming()) &&
           incoming().ownerUid == request.auth.uid &&
           incoming().accountKey == accountKey &&
+          incoming().profile.rWalletBalance <= 5001 &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
-        allow update: if isOwner(userId) && isValidId(userId) && isValidId(accountKey) &&
+        allow update: if isValidId(userId) && isValidId(accountKey) &&
           exists(/databases/$(database)/documents/users/$(userId)) &&
           isValidUserAccount(incoming()) &&
           incoming().ownerUid == existing().ownerUid &&
           incoming().accountKey == existing().accountKey &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          (existing().mpin == '' || incoming().mpin == existing().mpin) &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'mpin', 'profile', 'bookings', 'savedPassengers',
-            'walletTransactions', 'complaints', 'feedbacks', 'updatedAt'
-          ]);
+          incoming().updatedAt == request.time && (
+            (isAdmin() &&
+              incoming().mpin == existing().mpin &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'profile', 'walletTransactions', 'updatedAt'
+              ])) ||
+            (isOwner(userId) &&
+              (existing().mpin == '' || incoming().mpin == existing().mpin) &&
+              (incoming().profile.rWalletBalance <= existing().profile.rWalletBalance ||
+                incoming().bookings != existing().bookings) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'mpin', 'profile', 'bookings', 'savedPassengers',
+                'walletTransactions', 'complaints', 'feedbacks', 'updatedAt'
+              ]))
+          );
         allow delete: if isAdmin() && isValidId(userId) && isValidId(accountKey);
       }
     }

@@ -3,6 +3,7 @@ import {
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
+  signInAnonymously,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -141,7 +142,43 @@ export function formatFirebaseAuthError(err: unknown): string {
   if (code === 'auth/network-request-failed' || raw.includes('network-request-failed')) {
     return 'Network error reaching Firebase Auth. Please check your internet connection.';
   }
+  if (
+    code === 'auth/operation-not-allowed' ||
+    code === 'auth/admin-restricted-operation' ||
+    raw.includes('operation-not-allowed') ||
+    raw.includes('admin-restricted-operation')
+  ) {
+    return 'Anonymous sign-in is disabled in Firebase Console. Enable Authentication -> Sign-in method -> Anonymous.';
+  }
   return raw || 'Unable to connect Google / Firebase account. Please try again.';
+}
+
+let pendingAnonymousSignIn: Promise<User> | null = null;
+
+export async function ensureAnonymousFirebaseUser(): Promise<User> {
+  if (auth.currentUser) {
+    return auth.currentUser;
+  }
+  if (!pendingAnonymousSignIn) {
+    pendingAnonymousSignIn = signInAnonymously(auth)
+      .then((credential) => credential.user)
+      .catch((err) => {
+        const code = (err as { code?: string })?.code || '';
+        if (
+          code === 'auth/operation-not-allowed' ||
+          code === 'auth/admin-restricted-operation'
+        ) {
+          throw new Error(
+            'Anonymous sign-in is not enabled yet in Firebase Console (Authentication -> Sign-in method -> Anonymous).'
+          );
+        }
+        throw err;
+      })
+      .finally(() => {
+        pendingAnonymousSignIn = null;
+      });
+  }
+  return pendingAnonymousSignIn;
 }
 
 export async function signInWithGoogle(): Promise<User> {

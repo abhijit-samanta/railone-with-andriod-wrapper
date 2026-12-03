@@ -105,8 +105,9 @@ export interface AdminAuthGateLayout {
 export function resolveAdminAuthGateLayout(input: {
   serverReachable: boolean | null;
   isWebAdminBuild?: boolean;
+  firebaseSignedInAdmin?: boolean;
 }): AdminAuthGateLayout {
-  if (input.serverReachable === false || input.isWebAdminBuild) {
+  if (input.serverReachable === false || input.isWebAdminBuild || input.firebaseSignedInAdmin) {
     return {
       primaryMode: 'firebase-cloud',
       showServerPinByDefault: false,
@@ -118,9 +119,149 @@ export function resolveAdminAuthGateLayout(input: {
   };
 }
 
+function extractSummaryAdminEpochMs(user: AdminUserHistorySummary): number {
+  let maxMs = 0;
+  for (const tx of user.recentWalletTransactions ?? []) {
+    const match = /^wt-adm-(\d{10,16})(?:-|$)/.exec(String(tx?.id ?? '').trim());
+    if (!match) continue;
+    const ms = Number(match[1]);
+    if (Number.isFinite(ms) && ms > maxMs) {
+      maxMs = ms;
+    }
+  }
+  return maxMs;
+}
+
+function pickPreferredSummary<T extends AdminUserHistorySummary & { uid?: string }>(
+  existing: T,
+  incoming: T
+): { preferred: T; fallback: T } {
+  const existingAdminMs = extractSummaryAdminEpochMs(existing);
+  const incomingAdminMs = extractSummaryAdminEpochMs(incoming);
+  if (existingAdminMs !== incomingAdminMs) {
+    return incomingAdminMs > existingAdminMs
+      ? { preferred: incoming, fallback: existing }
+      : { preferred: existing, fallback: incoming };
+  }
+  const existingTs = Date.parse(existing.updatedAt || '') || 0;
+  const incomingTs = Date.parse(incoming.updatedAt || '') || 0;
+  return incomingTs >= existingTs
+    ? { preferred: incoming, fallback: existing }
+    : { preferred: existing, fallback: incoming };
+}
+
+export function mergeAdminUserSummaries<T extends AdminUserHistorySummary & { uid?: string }>(
+  serverUsers: T[],
+  cloudUsers: T[]
+): T[] {
+  const byKey = new Map<string, T>();
+  const keyToMpin = new Map<string, string>();
+
+  const upsert = (user: T) => {
+    const cleanKey = (user.userKey || '').trim().toLowerCase();
+    const mpin = (user.mpin || '').trim();
+    const matchedKeyByMpin = mpin ? keyToMpin.get(mpin) : undefined;
+    let targetKey = byKey.has(cleanKey)
+      ? cleanKey
+      : matchedKeyByMpin && byKey.has(matchedKeyByMpin)
+        ? matchedKeyByMpin
+        : cleanKey;
+
+    const existing = byKey.get(targetKey);
+    if (!existing) {
+      byKey.set(targetKey, user);
+      if (mpin) keyToMpin.set(mpin, targetKey);
+      return;
+    }
+
+    const { preferred, fallback } = pickPreferredSummary(existing, user);
+    const canonicalUserKey =
+      existing.userKey && !existing.userKey.startsWith('mpin_')
+        ? existing.userKey
+        : user.userKey && !user.userKey.startsWith('mpin_')
+          ? user.userKey
+          : preferred.userKey || existing.userKey || user.userKey;
+    const nextMapKey = canonicalUserKey.trim().toLowerCase();
+    if (nextMapKey && nextMapKey !== targetKey && !byKey.has(nextMapKey)) {
+      byKey.delete(targetKey);
+      targetKey = nextMapKey;
+    }
+
+    byKey.set(targetKey, {
+      ...fallback,
+      ...preferred,
+      userKey: canonicalUserKey,
+      uid: preferred.uid || fallback.uid,
+      mpin: preferred.mpin || fallback.mpin,
+      userName: preferred.userName || fallback.userName,
+      userMobile: preferred.userMobile || fallback.userMobile,
+    });
+    if (mpin) keyToMpin.set(mpin, targetKey);
+  };
+
+  for (const su of serverUsers) {
+    upsert(su);
+  }
+  for (const cu of cloudUsers) {
+    upsert(cu);
+  }
+
+  return Array.from(byKey.values()).sort((a, b) =>
+    (b.updatedAt || '').localeCompare(a.updatedAt || '')
+  );
+}
+
 export function filterCloudLogsForMpin(
   mpin: string,
   logs: AdminAuditLog[]
 ): AdminAuditLog[] {
   return logs.filter((l) => l.mpin === mpin);
+}
+
+export interface FirebaseAuthUserLike {
+  uid?: string | null;
+  email?: string | null;
+  emailVerified?: boolean | null;
+  isAnonymous?: boolean | null;
+}
+
+export function isVerifiedGoogleAuthUser(
+  user: FirebaseAuthUserLike | null | undefined
+): boolean {
+  if (!user) return false;
+  if (typeof user.uid !== 'string' || user.uid.trim().length === 0) return false;
+  if (user.isAnonymous === true) return false;
+  if (user.emailVerified !== true) return false;
+  return true;
+}
+
+export function canRunAdminFirestoreQuery(params: {
+  liveAuthUser: FirebaseAuthUserLike | null | undefined;
+  stateUser?: FirebaseAuthUserLike | null | undefined;
+  isFirebaseAdmin: boolean;
+}): boolean {
+  if (!params.isFirebaseAdmin) return false;
+  if (!isVerifiedGoogleAuthUser(params.liveAuthUser)) return false;
+  if (params.stateUser && params.stateUser.uid !== params.liveAuthUser?.uid) {
+    return false;
+  }
+  return true;
+}
+
+export function isSafeUserFirestoreSession(params: {
+  liveAuthUser: FirebaseAuthUserLike | null | undefined;
+  stateUser?: FirebaseAuthUserLike | null | undefined;
+}): boolean {
+  const liveUid = params.liveAuthUser?.uid;
+  if (typeof liveUid !== 'string' || liveUid.trim().length === 0) return false;
+  if (params.stateUser && params.stateUser.uid !== liveUid) return false;
+  return true;
+}
+
+export function shouldAutoFetchCloudSnapshot(params: {
+  forceRefresh?: boolean;
+  hasLoadedOnce: boolean;
+}): boolean {
+  if (params.forceRefresh) return true;
+  return !params.hasLoadedOnce;
 }

@@ -25,6 +25,7 @@ import {
   Trash2,
   Unlock,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { apiUrl } from '../lib/apiClient';
@@ -39,6 +40,7 @@ import {
   type FirestoreConnectionStatus,
 } from '../lib/firebase';
 import {
+  adminAdjustUserWalletInFirestore,
   adminClearMpinsInFirestore,
   adminFetchDashboardFromFirestore,
   adminFetchUsersFromFirestore,
@@ -48,6 +50,7 @@ import {
   adminUpdateMpinActionInFirestore,
   checkIsFirestoreAdmin,
   getFirebaseConsoleDatabaseUrl,
+  type AdminDashboardPayload,
   type FirestoreAdminUserSummary,
 } from '../lib/railFirestore';
 import {
@@ -56,8 +59,12 @@ import {
   isWebAdminMode,
 } from '../utils/runtimePlatform';
 import {
+  canRunAdminFirestoreQuery,
   findMatchingUserSummaryForMpin,
+  isVerifiedGoogleAuthUser,
+  mergeAdminUserSummaries,
   resolveAdminAuthGateLayout,
+  shouldAutoFetchCloudSnapshot,
 } from '../utils/firebaseAdminHelpers';
 
 export type AdminMpinStatus = 'Active' | 'Used' | 'Blocked' | 'Expired';
@@ -205,6 +212,39 @@ function StatusLabel({ status }: { status: AdminMpinStatus }) {
   }
 }
 
+const ADMIN_LAST_BATCH_STORAGE_KEY = 'railone_admin_last_batch_v1';
+
+interface AdminBatchResultState {
+  batchId: string;
+  generatedCount: number;
+  durationMs: number;
+  sampleMpins: string[];
+}
+
+function readPersistedLastBatch(): AdminBatchResultState | null {
+  try {
+    const raw = localStorage.getItem(ADMIN_LAST_BATCH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AdminBatchResultState>;
+    if (
+      parsed &&
+      typeof parsed.batchId === 'string' &&
+      typeof parsed.generatedCount === 'number' &&
+      Array.isArray(parsed.sampleMpins)
+    ) {
+      return {
+        batchId: parsed.batchId,
+        generatedCount: parsed.generatedCount,
+        durationMs: Number(parsed.durationMs || 0),
+        sampleMpins: parsed.sampleMpins.filter((p): p is string => typeof p === 'string').slice(0, 10),
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
 export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   // Admin PIN Auth State (token strictly in React memory — never localStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
@@ -231,12 +271,21 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     done: number;
     total: number;
   } | null>(null);
-  const [lastBatchResult, setLastBatchResult] = useState<{
-    batchId: string;
-    generatedCount: number;
-    durationMs: number;
-    sampleMpins: string[];
-  } | null>(null);
+  const [lastBatchResult, setLastBatchResultState] = useState<AdminBatchResultState | null>(() =>
+    readPersistedLastBatch()
+  );
+  const setLastBatchResult = useCallback((next: AdminBatchResultState | null) => {
+    setLastBatchResultState(next);
+    try {
+      if (next) {
+        localStorage.setItem(ADMIN_LAST_BATCH_STORAGE_KEY, JSON.stringify(next));
+      } else {
+        localStorage.removeItem(ADMIN_LAST_BATCH_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [copiedMpin, setCopiedMpin] = useState<string | null>(null);
   const [pendingClearScope, setPendingClearScope] = useState<
     null | 'all' | 'used-blocked-expired'
@@ -282,6 +331,21 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   const [userQuery, setUserQuery] = useState('');
   const [loadingUsers, setLoadingUsers] = useState(false);
 
+  // Admin-only R-Wallet Balance Control State
+  const [walletEditorTarget, setWalletEditorTarget] = useState<{
+    userKey: string;
+    userName: string;
+    userMobile: string;
+    mpin: string | null;
+    currentBalance: number;
+    uid?: string;
+  } | null>(null);
+  const [walletMode, setWalletMode] = useState<'add' | 'set'>('add');
+  const [walletAmountInput, setWalletAmountInput] = useState('500');
+  const [walletNoteInput, setWalletNoteInput] = useState('');
+  const [walletModalError, setWalletModalError] = useState<string | null>(null);
+  const [savingWallet, setSavingWallet] = useState(false);
+
   // Audit Logs State
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
   const [auditTotal, setAuditTotal] = useState(0);
@@ -315,25 +379,57 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   const [showServerPinInCloud, setShowServerPinInCloud] = useState(false);
   const explicitlyLockedRef = useRef(false);
   const autoSyncedUidRef = useRef<string | null>(null);
+  const authCheckSeqRef = useRef(0);
+  const statsRef = useRef<AdminStats | null>(null);
+  const cloudUsersRef = useRef<FirestoreAdminUserSummary[]>([]);
+  const cloudItemsRef = useRef<AdminMpinRecord[]>([]);
+  const cloudLogsRef = useRef<AdminAuditLog[]>([]);
+  const cloudLoadedOnceRef = useRef(false);
+  const cloudFetchInFlightRef = useRef<Promise<{
+    dashboard: AdminDashboardPayload;
+    users: FirestoreAdminUserSummary[];
+  } | null> | null>(null);
+
+  statsRef.current = stats;
+  cloudUsersRef.current = cloudUsers;
+  cloudItemsRef.current = cloudItemsCache;
+  cloudLogsRef.current = cloudLogsCache;
+
+  const hasLiveFirebaseAdmin = canRunAdminFirestoreQuery({
+    liveAuthUser: auth.currentUser,
+    stateUser: firebaseUser,
+    isFirebaseAdmin,
+  });
 
   const isFirebaseCloudOnly =
     !adminToken &&
     firebaseCloudUnlocked &&
-    Boolean(firebaseUser?.emailVerified && isFirebaseAdmin);
+    hasLiveFirebaseAdmin;
   const isUnlocked = Boolean(adminToken || isFirebaseCloudOnly);
 
   useEffect(() => {
     const unsubStatus = subscribeFirestoreStatus(setFirestoreStatus);
     const unsubAuth = onAuthStateChanged(auth, (user) => {
+      const seq = ++authCheckSeqRef.current;
       setFirebaseUser(user);
       setFirebaseSyncError(null);
-      if (!user) {
+      if (!isVerifiedGoogleAuthUser(user) || !user) {
         setIsFirebaseAdmin(false);
         setFirebaseCloudUnlocked(false);
+        cloudLoadedOnceRef.current = false;
+        cloudFetchInFlightRef.current = null;
         return;
       }
       void checkIsFirestoreAdmin(user).then((allowed) => {
+        if (authCheckSeqRef.current !== seq || auth.currentUser?.uid !== user.uid) {
+          return;
+        }
         setIsFirebaseAdmin(allowed);
+        if (!allowed) {
+          setFirebaseCloudUnlocked(false);
+          cloudLoadedOnceRef.current = false;
+          cloudFetchInFlightRef.current = null;
+        }
       });
     });
     return () => {
@@ -347,13 +443,11 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
       !adminToken &&
       !firebaseCloudUnlocked &&
       !explicitlyLockedRef.current &&
-      (serverReachable === false || isWebAdminMode()) &&
-      firebaseUser?.emailVerified &&
-      isFirebaseAdmin
+      hasLiveFirebaseAdmin
     ) {
       setFirebaseCloudUnlocked(true);
     }
-  }, [adminToken, firebaseCloudUnlocked, serverReachable, firebaseUser, isFirebaseAdmin]);
+  }, [adminToken, firebaseCloudUnlocked, hasLiveFirebaseAdmin]);
 
   const checkAuthStatus = useCallback(async () => {
     setAuthChecking(true);
@@ -469,70 +563,124 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   };
 
   const loadFirebaseAccountData = useCallback(
-    async (alsoPopulateDashboard = false) => {
-      if (!firebaseUser?.emailVerified || !isFirebaseAdmin) return null;
-      setLoadingCloudAccount(true);
-      setFirebaseSyncError(null);
-      try {
-        const [dashboard, users] = await Promise.all([
-          adminFetchDashboardFromFirestore(),
-          adminFetchUsersFromFirestore(),
-        ]);
-        setCloudItemsCache(dashboard.items);
-        setCloudLogsCache(dashboard.logs);
-        setCloudUsers(users);
-        if (alsoPopulateDashboard) {
-          setStats(dashboard.stats);
-        }
-        return { dashboard, users };
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Unable to load live Firebase Firestore account data.';
-        setFirebaseSyncError(msg);
-        if (alsoPopulateDashboard) {
-          setPanelError(msg);
-        }
+    async (alsoPopulateDashboard = false, forceRefresh = false) => {
+      const liveUser = auth.currentUser;
+      if (
+        !canRunAdminFirestoreQuery({
+          liveAuthUser: liveUser,
+          stateUser: firebaseUser,
+          isFirebaseAdmin,
+        }) ||
+        !liveUser
+      ) {
         return null;
-      } finally {
-        setLoadingCloudAccount(false);
       }
+
+      if (!forceRefresh && cloudFetchInFlightRef.current) {
+        const shared = await cloudFetchInFlightRef.current;
+        if (alsoPopulateDashboard && shared) {
+          statsRef.current = shared.dashboard.stats;
+          setStats(shared.dashboard.stats);
+        }
+        return shared;
+      }
+
+      const run = (async () => {
+        setLoadingCloudAccount(true);
+        setFirebaseSyncError(null);
+        try {
+          await liveUser.getIdToken();
+          if (auth.currentUser?.uid !== liveUser.uid) {
+            return null;
+          }
+          const [dashboard, users] = await Promise.all([
+            adminFetchDashboardFromFirestore(),
+            adminFetchUsersFromFirestore(),
+          ]);
+          cloudItemsRef.current = dashboard.items;
+          cloudLogsRef.current = dashboard.logs;
+          cloudUsersRef.current = users;
+          cloudLoadedOnceRef.current = true;
+          setCloudItemsCache(dashboard.items);
+          setCloudLogsCache(dashboard.logs);
+          setCloudUsers(users);
+          if (alsoPopulateDashboard) {
+            statsRef.current = dashboard.stats;
+            setStats(dashboard.stats);
+          }
+          if (!adminToken) {
+            setFirebaseLastSyncNote(
+              `Connected to Firebase Firestore (${formatIndianNumber(dashboard.items.length)} MPINs, ${formatIndianNumber(users.length)} users loaded).`
+            );
+          }
+          return { dashboard, users };
+        } catch (err) {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Unable to load live Firebase Firestore account data.';
+          setFirebaseSyncError(msg);
+          if (alsoPopulateDashboard) {
+            setPanelError(msg);
+          }
+          return null;
+        } finally {
+          cloudFetchInFlightRef.current = null;
+          setLoadingCloudAccount(false);
+        }
+      })();
+
+      cloudFetchInFlightRef.current = run;
+      return run;
     },
-    [firebaseUser, isFirebaseAdmin]
+    [adminToken, firebaseUser, isFirebaseAdmin]
   );
 
-  const loadStats = useCallback(async () => {
-    if (!adminToken) {
-      if (isFirebaseCloudOnly) {
-        setLoadingStats(true);
-        try {
-          await loadFirebaseAccountData(true);
-        } finally {
-          setLoadingStats(false);
+  const loadStats = useCallback(
+    async (forceRefresh = false) => {
+      if (!adminToken) {
+        if (isFirebaseCloudOnly) {
+          if (
+            shouldAutoFetchCloudSnapshot({
+              forceRefresh,
+              hasLoadedOnce: cloudLoadedOnceRef.current,
+            }) ||
+            !statsRef.current
+          ) {
+            setLoadingStats(true);
+            try {
+              await loadFirebaseAccountData(true, forceRefresh);
+            } finally {
+              setLoadingStats(false);
+            }
+          }
         }
-      }
-      return;
-    }
-    setLoadingStats(true);
-    try {
-      const res = await adminFetch('/api/admin/stats');
-      const data = (await res.json()) as {
-        ok?: boolean;
-        adminAuthMode?: AdminAuthMode;
-        stats?: AdminStats;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.stats) {
-        setPanelError(data.error || 'Unable to load Admin statistics.');
         return;
       }
-      if (data.adminAuthMode) setAuthMode(data.adminAuthMode);
-      setStats(data.stats);
-    } catch {
-      setPanelError('Unable to load Admin statistics.');
-    } finally {
-      setLoadingStats(false);
-    }
-  }, [adminToken, isFirebaseCloudOnly, adminFetch, loadFirebaseAccountData]);
+      setLoadingStats(true);
+      try {
+        const res = await adminFetch('/api/admin/stats');
+        const data = (await res.json()) as {
+          ok?: boolean;
+          adminAuthMode?: AdminAuthMode;
+          stats?: AdminStats;
+          error?: string;
+        };
+        if (!res.ok || !data.ok || !data.stats) {
+          setPanelError(data.error || 'Unable to load Admin statistics.');
+          return;
+        }
+        if (data.adminAuthMode) setAuthMode(data.adminAuthMode);
+        statsRef.current = data.stats;
+        setStats(data.stats);
+      } catch {
+        setPanelError('Unable to load Admin statistics.');
+      } finally {
+        setLoadingStats(false);
+      }
+    },
+    [adminToken, isFirebaseCloudOnly, adminFetch, loadFirebaseAccountData]
+  );
 
   const loadSerialList = useCallback(
     async (
@@ -544,11 +692,12 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         if (isFirebaseCloudOnly) {
           setLoadingSerial(true);
           try {
-            const payload =
-              cloudItemsCache.length > 0
-                ? { dashboard: { items: cloudItemsCache } }
-                : await loadFirebaseAccountData(true);
-            const allItems = payload?.dashboard.items ?? cloudItemsCache;
+            const payload = shouldAutoFetchCloudSnapshot({
+              hasLoadedOnce: cloudLoadedOnceRef.current,
+            })
+              ? await loadFirebaseAccountData(true)
+              : { dashboard: { items: cloudItemsRef.current } };
+            const allItems = payload?.dashboard.items ?? cloudItemsRef.current;
             const filtered = overrideStatus
               ? allItems.filter((item) => item.status === overrideStatus)
               : allItems;
@@ -602,7 +751,6 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     [
       adminToken,
       isFirebaseCloudOnly,
-      cloudItemsCache,
       loadFirebaseAccountData,
       adminFetch,
       serialLimit,
@@ -616,11 +764,12 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         if (isFirebaseCloudOnly) {
           setLoadingRegistry(true);
           try {
-            const payload =
-              cloudItemsCache.length > 0
-                ? { dashboard: { items: cloudItemsCache } }
-                : await loadFirebaseAccountData(true);
-            const allItems = payload?.dashboard.items ?? cloudItemsCache;
+            const payload = shouldAutoFetchCloudSnapshot({
+              hasLoadedOnce: cloudLoadedOnceRef.current,
+            })
+              ? await loadFirebaseAccountData(true)
+              : { dashboard: { items: cloudItemsRef.current } };
+            const allItems = payload?.dashboard.items ?? cloudItemsRef.current;
             const q = searchQuery.trim().toLowerCase();
             const filtered = allItems.filter((item) => {
               if (statusFilter && item.status !== statusFilter) return false;
@@ -709,7 +858,6 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     [
       adminToken,
       isFirebaseCloudOnly,
-      cloudItemsCache,
       loadFirebaseAccountData,
       adminFetch,
       sortBy,
@@ -725,11 +873,12 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         if (isFirebaseCloudOnly) {
           setLoadingLogs(true);
           try {
-            const payload =
-              cloudLogsCache.length > 0
-                ? { dashboard: { logs: cloudLogsCache } }
-                : await loadFirebaseAccountData(true);
-            const allLogs = payload?.dashboard.logs ?? cloudLogsCache;
+            const payload = shouldAutoFetchCloudSnapshot({
+              hasLoadedOnce: cloudLoadedOnceRef.current,
+            })
+              ? await loadFirebaseAccountData(true)
+              : { dashboard: { logs: cloudLogsRef.current } };
+            const allLogs = payload?.dashboard.logs ?? cloudLogsRef.current;
             const q = auditQuery.trim().toLowerCase();
             const filtered = allLogs.filter((log) => {
               if (auditOutcomeFilter && log.outcome !== auditOutcomeFilter) return false;
@@ -790,7 +939,6 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     [
       adminToken,
       isFirebaseCloudOnly,
-      cloudLogsCache,
       loadFirebaseAccountData,
       adminFetch,
       auditQuery,
@@ -826,14 +974,24 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   }, [activeTab, highlightedSerial, serialItems]);
 
   const loadUserAccounts = useCallback(
-    async (targetPage = 1) => {
+    async (
+      targetPage = 1,
+      forceCloudRefresh = false,
+      overrideCloudUsers?: FirestoreAdminUserSummary[]
+    ) => {
       if (!adminToken) {
         if (isFirebaseCloudOnly) {
           setLoadingUsers(true);
           try {
-            const payload =
-              cloudUsers.length > 0 ? { users: cloudUsers } : await loadFirebaseAccountData(true);
-            const allUsers = payload?.users ?? cloudUsers;
+            const payload = overrideCloudUsers
+              ? { users: overrideCloudUsers }
+              : shouldAutoFetchCloudSnapshot({
+                    forceRefresh: forceCloudRefresh,
+                    hasLoadedOnce: cloudLoadedOnceRef.current,
+                  })
+                ? await loadFirebaseAccountData(true, forceCloudRefresh)
+                : { users: cloudUsersRef.current };
+            const allUsers = mergeAdminUserSummaries([], payload?.users ?? cloudUsersRef.current);
             const q = userQuery.trim().toLowerCase();
             const filtered = allUsers.filter((u) => {
               if (!q) return true;
@@ -876,17 +1034,68 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
           setPanelError(data.error || 'Unable to load user account histories.');
           return;
         }
-        setUserAccounts(data.items ?? []);
-        setUserAccountsTotal(data.total ?? 0);
-        setUserAccountsPage(data.page ?? targetPage);
-        setUserAccountsTotalPages(data.totalPages ?? 1);
+        const serverItems = data.items ?? [];
+        if (
+          canRunAdminFirestoreQuery({
+            liveAuthUser: auth.currentUser,
+            stateUser: firebaseUser,
+            isFirebaseAdmin,
+          })
+        ) {
+          let activeCloudUsers = overrideCloudUsers ?? cloudUsersRef.current;
+          if (
+            !overrideCloudUsers &&
+            shouldAutoFetchCloudSnapshot({
+              forceRefresh: forceCloudRefresh,
+              hasLoadedOnce: cloudLoadedOnceRef.current,
+            })
+          ) {
+            try {
+              activeCloudUsers = await adminFetchUsersFromFirestore();
+              cloudUsersRef.current = activeCloudUsers;
+              cloudLoadedOnceRef.current = true;
+              setCloudUsers(activeCloudUsers);
+            } catch {
+              // keep server users if cloud fetch fails
+            }
+          }
+          const q = userQuery.trim().toLowerCase();
+          const matchingCloudUsers = activeCloudUsers.filter((u) => {
+            if (!q) return true;
+            const hay = [u.userKey, u.userName, u.userMobile, u.mpin || '', u.email]
+              .join(' ')
+              .toLowerCase();
+            return hay.includes(q);
+          });
+          const merged = mergeAdminUserSummaries(
+            serverItems as Array<AdminUserHistorySummary & { uid?: string }>,
+            matchingCloudUsers
+          );
+          setUserAccounts(merged);
+          setUserAccountsTotal(Math.max(data.total ?? 0, merged.length));
+          setUserAccountsPage(data.page ?? targetPage);
+          setUserAccountsTotalPages(data.totalPages ?? 1);
+        } else {
+          setUserAccounts(serverItems);
+          setUserAccountsTotal(data.total ?? 0);
+          setUserAccountsPage(data.page ?? targetPage);
+          setUserAccountsTotalPages(data.totalPages ?? 1);
+        }
       } catch {
         setPanelError('Unable to load user account histories.');
       } finally {
         setLoadingUsers(false);
       }
     },
-    [adminToken, isFirebaseCloudOnly, cloudUsers, loadFirebaseAccountData, adminFetch, userQuery]
+    [
+      adminToken,
+      isFirebaseCloudOnly,
+      firebaseUser,
+      isFirebaseAdmin,
+      loadFirebaseAccountData,
+      adminFetch,
+      userQuery,
+    ]
   );
 
   useEffect(() => {
@@ -902,7 +1111,16 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   }, [isUnlocked, activeTab, loadUserAccounts]);
 
   useEffect(() => {
-    if (isUnlocked && activeTab === 'firebase' && firebaseUser?.emailVerified && isFirebaseAdmin) {
+    if (
+      isUnlocked &&
+      activeTab === 'firebase' &&
+      !cloudLoadedOnceRef.current &&
+      canRunAdminFirestoreQuery({
+        liveAuthUser: auth.currentUser,
+        stateUser: firebaseUser,
+        isFirebaseAdmin,
+      })
+    ) {
       void loadFirebaseAccountData(isFirebaseCloudOnly);
     }
   }, [
@@ -914,8 +1132,39 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     loadFirebaseAccountData,
   ]);
 
+  type CompactSyncRecord = {
+    serialNumber?: number;
+    id?: number;
+    mpin: string;
+    batchId: string;
+    generatedAt?: string;
+    expiresAt?: string | null;
+    status: AdminMpinStatus;
+    deviceLocked: boolean;
+    totalLoginCount: number;
+    failedAttempts: number;
+    boundUserKey?: string | null;
+  };
+
   const fetchServerMpinsForSync = useCallback(
-    async (maxRecords: number, sortDir: 'asc' | 'desc' = 'desc'): Promise<AdminMpinRecord[]> => {
+    async (maxRecords = 200000, sortDir: 'asc' | 'desc' = 'asc'): Promise<CompactSyncRecord[]> => {
+      try {
+        const compactRes = await adminFetch('/api/admin/mpins/export-compact');
+        if (compactRes.ok) {
+          const compactData = (await compactRes.json()) as {
+            ok?: boolean;
+            items?: CompactSyncRecord[];
+          };
+          if (compactData.ok && Array.isArray(compactData.items)) {
+            const ordered =
+              sortDir === 'desc' ? [...compactData.items].reverse() : compactData.items;
+            return ordered.slice(0, maxRecords);
+          }
+        }
+      } catch {
+        // fall back to paginated fetch below
+      }
+
       const collected: AdminMpinRecord[] = [];
       let page = 1;
       while (collected.length < maxRecords) {
@@ -946,17 +1195,46 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
 
   const syncBidirectionalWithFirebase = useCallback(
     async (announce = true) => {
-      if (!adminToken || !firebaseUser?.emailVerified || !isFirebaseAdmin) return;
+      const liveUser = auth.currentUser;
+      if (
+        !adminToken ||
+        !liveUser ||
+        !canRunAdminFirestoreQuery({
+          liveAuthUser: liveUser,
+          stateUser: firebaseUser,
+          isFirebaseAdmin,
+        })
+      ) {
+        return;
+      }
       setFirebaseSyncError(null);
       setSyncingFirebase(true);
       try {
-        // 1. Pull MPINs & user login claims stored in Firebase Firestore into server SQLite
-        const cloud = await adminFetchDashboardFromFirestore();
+        await liveUser.getIdToken();
+        if (auth.currentUser?.uid !== liveUser.uid) {
+          return;
+        }
+        // 1. Pull sharded MPINs & user login claims stored in Firebase Firestore into server SQLite
+        const [cloud, users] = await Promise.all([
+          adminFetchDashboardFromFirestore(),
+          adminFetchUsersFromFirestore(),
+        ]);
+        cloudItemsRef.current = cloud.items;
+        cloudLogsRef.current = cloud.logs;
+        cloudUsersRef.current = users;
+        cloudLoadedOnceRef.current = true;
+        setCloudItemsCache(cloud.items);
+        setCloudLogsCache(cloud.logs);
+        setCloudUsers(users);
         let importedCount = 0;
         let updatedLocalCount = 0;
         if (cloud.items.length > 0) {
-          for (let i = 0; i < cloud.items.length; i += 2000) {
-            const slice = cloud.items.slice(i, i + 2000);
+          const IMPORT_CHUNK = 20000;
+          for (let i = 0; i < cloud.items.length; i += IMPORT_CHUNK) {
+            const slice = cloud.items.slice(i, i + IMPORT_CHUNK);
+            setFirebaseLastSyncNote(
+              `Restoring ${formatIndianNumber(Math.min(cloud.items.length, i + slice.length))} / ${formatIndianNumber(cloud.items.length)} MPINs from Firebase...`
+            );
             const impRes = await adminFetch('/api/admin/mpins/import', {
               method: 'POST',
               body: JSON.stringify({ items: slice }),
@@ -969,23 +1247,37 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
               };
               importedCount += impData.importedCount ?? 0;
               updatedLocalCount += impData.updatedCount ?? 0;
-              if (impData.stats) setStats(impData.stats);
+              if (impData.stats) {
+                statsRef.current = impData.stats;
+                setStats(impData.stats);
+              }
             }
           }
         }
 
-        // 2. Push any unclaimed server MPINs / status updates to Firebase Firestore
-        const targetLimit = Math.min(
-          5000,
-          Math.max(1, (stats?.totalGenerated ?? 0) + importedCount || 5000)
+        // 2. Push any unclaimed server MPINs / status updates to Firebase Firestore (full pool, no 20k cap)
+        const records = await fetchServerMpinsForSync(200000, 'asc');
+        const maxRecordSerial = records.reduce(
+          (acc, rec) => Math.max(acc, Number(rec.serialNumber ?? rec.id ?? 0)),
+          0
         );
-        const records = await fetchServerMpinsForSync(targetLimit, 'asc');
+        const currentStats = statsRef.current;
         const result = await adminSyncServerMpinsToFirestore({
           records,
-          enforceDeviceLock: stats?.enforceDeviceLock ?? cloud.stats.enforceDeviceLock,
-          lastBatchId: stats?.lastBatchId ?? cloud.stats.lastBatchId ?? '',
-          lastSerialNumber: Math.max(stats?.totalGenerated ?? 0, records.length),
-          lastGeneratedAt: stats?.lastGeneratedAt ?? new Date().toISOString(),
+          existingCloudItems: cloud.items,
+          enforceDeviceLock:
+            currentStats?.enforceDeviceLock ?? cloud.stats.enforceDeviceLock ?? false,
+          lastBatchId: currentStats?.lastBatchId ?? cloud.stats.lastBatchId ?? '',
+          lastSerialNumber: Math.max(
+            currentStats?.totalGenerated ?? 0,
+            maxRecordSerial,
+            records.length
+          ),
+          lastGeneratedAt: currentStats?.lastGeneratedAt ?? new Date().toISOString(),
+          onProgress: (done, total) =>
+            setFirebaseLastSyncNote(
+              `Syncing ${formatIndianNumber(done)} / ${formatIndianNumber(total)} MPIN updates to Firebase Firestore...`
+            ),
         });
 
         await Promise.all([
@@ -1013,10 +1305,6 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
       isFirebaseAdmin,
       adminFetch,
       fetchServerMpinsForSync,
-      stats?.totalGenerated,
-      stats?.enforceDeviceLock,
-      stats?.lastBatchId,
-      stats?.lastGeneratedAt,
       loadStats,
       loadRegistry,
       activeTab,
@@ -1027,12 +1315,21 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   );
 
   useEffect(() => {
-    if (!adminToken || !firebaseUser?.emailVerified || !isFirebaseAdmin) {
-      if (!firebaseUser) autoSyncedUidRef.current = null;
+    const liveUser = auth.currentUser;
+    if (
+      !adminToken ||
+      !liveUser ||
+      !canRunAdminFirestoreQuery({
+        liveAuthUser: liveUser,
+        stateUser: firebaseUser,
+        isFirebaseAdmin,
+      })
+    ) {
+      if (!firebaseUser || !liveUser) autoSyncedUidRef.current = null;
       return;
     }
-    if (autoSyncedUidRef.current === firebaseUser.uid) return;
-    autoSyncedUidRef.current = firebaseUser.uid;
+    if (autoSyncedUidRef.current === liveUser.uid) return;
+    autoSyncedUidRef.current = liveUser.uid;
     void syncBidirectionalWithFirebase(false);
   }, [adminToken, firebaseUser, isFirebaseAdmin, syncBidirectionalWithFirebase]);
 
@@ -1041,8 +1338,11 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     if (unlockCloudMode) setAuthError(null);
     setConnectingFirebase(true);
     try {
-      const activeUser =
-        firebaseUser?.emailVerified ? firebaseUser : await signInWithGoogle();
+      const liveUser = auth.currentUser;
+      const activeUser = isVerifiedGoogleAuthUser(liveUser) && liveUser
+        ? liveUser
+        : await signInWithGoogle();
+      await activeUser.getIdToken(true);
       setFirebaseUser(activeUser);
       const allowed = await checkIsFirestoreAdmin(activeUser);
       setIsFirebaseAdmin(allowed);
@@ -1051,11 +1351,12 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         setFirebaseSyncError(msg);
         if (unlockCloudMode) setAuthError(msg);
       } else {
+        cloudLoadedOnceRef.current = false;
         if (unlockCloudMode) {
           explicitlyLockedRef.current = false;
           setFirebaseCloudUnlocked(true);
         }
-        setFirebaseLastSyncNote('Firebase Firestore connected — syncing MPINs & user claims...');
+        setFirebaseLastSyncNote('Firebase Firestore connected — loading cloud database...');
       }
     } catch (err) {
       const msg = formatFirebaseAuthError(err);
@@ -1068,16 +1369,22 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
 
   const handleDisconnectFirebase = async () => {
     setFirebaseSyncError(null);
+    authCheckSeqRef.current += 1;
+    autoSyncedUidRef.current = null;
+    cloudLoadedOnceRef.current = false;
+    cloudFetchInFlightRef.current = null;
+    cloudUsersRef.current = [];
+    cloudItemsRef.current = [];
+    cloudLogsRef.current = [];
+    setFirebaseCloudUnlocked(false);
+    setIsFirebaseAdmin(false);
+    setFirebaseUser(null);
+    setFirebaseLastSyncNote(null);
+    setCloudUsers([]);
+    setCloudItemsCache([]);
+    setCloudLogsCache([]);
     try {
       await signOutFirebase();
-      autoSyncedUidRef.current = null;
-      setFirebaseUser(null);
-      setIsFirebaseAdmin(false);
-      setFirebaseCloudUnlocked(false);
-      setFirebaseLastSyncNote(null);
-      setCloudUsers([]);
-      setCloudItemsCache([]);
-      setCloudLogsCache([]);
     } catch (err) {
       setFirebaseSyncError(formatFirebaseAuthError(err));
     }
@@ -1103,7 +1410,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
           (done, total) => setGenerationProgress({ done, total })
         );
         setLastBatchResult(res);
-        await loadFirebaseAccountData(true);
+        await loadFirebaseAccountData(true, true);
         await loadRegistry(1);
         if (activeTab === 'serial') {
           await loadSerialList(1, serialLimit, serialStatusFilter);
@@ -1144,29 +1451,32 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
       });
 
       let notice = `Generated ${formatIndianNumber(generatedTotal)} unique MPINs in ${data.durationMs ?? 0}ms.`;
-      if (firebaseUser?.emailVerified && isFirebaseAdmin) {
-        if (generatedTotal <= 2000) {
-          try {
-            const newest = await fetchServerMpinsForSync(generatedTotal, 'desc');
-            const synced = await adminSyncServerMpinsToFirestore({
-              records: newest,
-              enforceDeviceLock: data.stats?.enforceDeviceLock ?? stats?.enforceDeviceLock ?? true,
-              lastBatchId: data.batchId || '',
-              lastSerialNumber: data.stats?.totalGenerated ?? generatedTotal,
-              lastGeneratedAt: data.stats?.lastGeneratedAt ?? new Date().toISOString(),
-            });
-            notice += ` Synced ${formatIndianNumber(synced.createdCount)} MPINs to Firebase Firestore.`;
-            setFirebaseLastSyncNote(`Last batch ${data.batchId || ''} synced to Firebase Firestore.`);
-          } catch (err) {
-            setFirebaseSyncError(
-              err instanceof Error ? err.message : 'Server saved MPINs, but Firebase sync failed.'
-            );
-          }
-        } else {
+      if (hasLiveFirebaseAdmin) {
+        try {
+          setGenerationProgress({ done: 0, total: generatedTotal });
+          const newest = await fetchServerMpinsForSync(generatedTotal, 'desc');
+          const synced = await adminSyncServerMpinsToFirestore({
+            records: newest,
+            existingCloudItems: cloudItemsCache.length > 0 ? cloudItemsCache : undefined,
+            enforceDeviceLock: data.stats?.enforceDeviceLock ?? stats?.enforceDeviceLock ?? false,
+            lastBatchId: data.batchId || '',
+            lastSerialNumber: data.stats?.totalGenerated ?? generatedTotal,
+            lastGeneratedAt: data.stats?.lastGeneratedAt ?? new Date().toISOString(),
+            onProgress: (done, total) => setGenerationProgress({ done, total }),
+          });
+          notice += ` Permanently synced ${formatIndianNumber(synced.createdCount)} MPINs to Firebase Firestore.`;
           setFirebaseLastSyncNote(
-            'Batch exceeds 2,000 MPINs — saved on server. Click "Sync MPINs to Firebase" to push up to 5,000 at a time.'
+            `Batch ${data.batchId || ''} synced permanently to Firebase Firestore (${formatIndianNumber(synced.createdCount)} MPINs sharded).`
+          );
+        } catch (err) {
+          setFirebaseSyncError(
+            err instanceof Error ? err.message : 'Server saved MPINs, but Firebase sync failed.'
           );
         }
+      } else {
+        setFirebaseLastSyncNote(
+          'Saved to local server disk only — connect Firebase Admin above to store MPINs permanently in Firestore across container shutdowns.'
+        );
       }
 
       setPanelNotice(notice);
@@ -1193,7 +1503,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         if (scope === 'all') setLastBatchResult(null);
         setSelectedDetail(null);
         setPendingClearScope(null);
-        await loadFirebaseAccountData(true);
+        await loadFirebaseAccountData(true, true);
         await loadRegistry(1);
         if (activeTab === 'serial') {
           await loadSerialList(1, serialLimit, serialStatusFilter);
@@ -1226,7 +1536,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
       if (data.stats) setStats(data.stats);
       const deletedCount = data.deletedMpins ?? 0;
 
-      if (firebaseUser?.emailVerified && isFirebaseAdmin) {
+      if (hasLiveFirebaseAdmin) {
         try {
           const cloudRes = await adminClearMpinsInFirestore(scope);
           setFirebaseLastSyncNote(
@@ -1278,10 +1588,15 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
   ) => {
     if (!isUnlocked) return;
     setPanelError(null);
+    const localFallback =
+      cloudItemsCache.find((item) => item.mpin === mpin) ??
+      registryItems.find((item) => item.mpin === mpin) ??
+      serialItems.find((item) => item.mpin === mpin) ??
+      (selectedDetail?.record.mpin === mpin ? selectedDetail.record : null);
     try {
       if (isFirebaseCloudOnly) {
-        await adminUpdateMpinActionInFirestore(mpin, action);
-        const refreshed = await loadFirebaseAccountData(true);
+        await adminUpdateMpinActionInFirestore(mpin, action, localFallback);
+        const refreshed = await loadFirebaseAccountData(true, true);
         const updatedRecord =
           refreshed?.dashboard.items.find((item) => item.mpin === mpin) ?? null;
         if (selectedDetail && updatedRecord && selectedDetail.record.mpin === mpin) {
@@ -1317,9 +1632,9 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
       if (selectedDetail && data.record && selectedDetail.record.mpin === mpin) {
         setSelectedDetail({ ...selectedDetail, record: data.record });
       }
-      if (firebaseUser?.emailVerified && isFirebaseAdmin) {
+      if (hasLiveFirebaseAdmin) {
         try {
-          await adminUpdateMpinActionInFirestore(mpin, action);
+          await adminUpdateMpinActionInFirestore(mpin, action, data.record ?? localFallback);
         } catch (err) {
           setFirebaseSyncError(
             err instanceof Error ? err.message : 'Unable to mirror MPIN update to Firebase.'
@@ -1453,7 +1768,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
         return;
       }
       if (data.stats) setStats(data.stats);
-      if (firebaseUser?.emailVerified && isFirebaseAdmin) {
+      if (hasLiveFirebaseAdmin) {
         try {
           await adminToggleDeviceLockInFirestore(nextLock);
         } catch (err) {
@@ -1506,6 +1821,253 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     setTimeout(() => setCopiedMpin((prev) => (prev === pin ? null : prev)), 1500);
   };
 
+  const openWalletEditor = (target: {
+    userKey: string;
+    userName: string;
+    userMobile: string;
+    mpin: string | null;
+    currentBalance: number;
+    uid?: string;
+  }) => {
+    setPanelError(null);
+    setWalletModalError(null);
+    setWalletEditorTarget(target);
+    setWalletMode('add');
+    setWalletAmountInput('500');
+    setWalletNoteInput('');
+  };
+
+  const handleSaveAdminWallet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isUnlocked || !walletEditorTarget) return;
+    setPanelError(null);
+    setPanelNotice(null);
+    setWalletModalError(null);
+
+    const parsedAmount = Number(walletAmountInput);
+    if (!Number.isFinite(parsedAmount)) {
+      setWalletModalError('Enter a valid wallet amount.');
+      return;
+    }
+    if (walletMode === 'add' && (parsedAmount <= 0 || parsedAmount > 1_000_000)) {
+      setWalletModalError('Amount to add must be between ₹1 and ₹10,00,000.');
+      return;
+    }
+    if (walletMode === 'set' && (parsedAmount < 0 || parsedAmount > 1_000_000)) {
+      setWalletModalError('Wallet balance must be between ₹0 and ₹10,00,000.');
+      return;
+    }
+
+    setSavingWallet(true);
+    try {
+      let updatedBalance: number | null = null;
+      let updatedSummary: AdminUserHistorySummary | null = null;
+      let serverUpdated = false;
+      let serverErrorMsg: string | null = null;
+
+      const hasFirebaseAdmin = canRunAdminFirestoreQuery({
+        liveAuthUser: auth.currentUser,
+        stateUser: firebaseUser,
+        isFirebaseAdmin,
+      });
+      let resolvedCloudUsers = cloudUsers;
+      if (hasFirebaseAdmin && resolvedCloudUsers.length === 0) {
+        try {
+          resolvedCloudUsers = await adminFetchUsersFromFirestore();
+          setCloudUsers(resolvedCloudUsers);
+        } catch {
+          // best-effort lookup
+        }
+      }
+
+      const targetKeyLower = walletEditorTarget.userKey.trim().toLowerCase();
+      const targetMpinTrim = walletEditorTarget.mpin?.trim() || '';
+      const cloudTargetsMap = new Map<string, { uid: string; accountKey: string }>();
+      for (const cu of resolvedCloudUsers) {
+        const keyMatch = cu.userKey.trim().toLowerCase() === targetKeyLower;
+        const mpinMatch = Boolean(targetMpinTrim && cu.mpin === targetMpinTrim);
+        if (keyMatch || mpinMatch) {
+          const idKey = `${cu.uid}::${cu.userKey}`;
+          if (!cloudTargetsMap.has(idKey)) {
+            cloudTargetsMap.set(idKey, { uid: cu.uid, accountKey: cu.userKey });
+          }
+        }
+      }
+      if (walletEditorTarget.uid) {
+        const idKey = `${walletEditorTarget.uid}::${walletEditorTarget.userKey}`;
+        if (!cloudTargetsMap.has(idKey)) {
+          cloudTargetsMap.set(idKey, {
+            uid: walletEditorTarget.uid,
+            accountKey: walletEditorTarget.userKey,
+          });
+        }
+      }
+      const cloudTargets = Array.from(cloudTargetsMap.values());
+      const matchingCloudUid = cloudTargets[0]?.uid;
+
+      const adminOpIso = new Date().toISOString();
+      const adminOpEpoch = Date.parse(adminOpIso) || Date.now();
+      const adminOpTxId = `wt-adm-${adminOpEpoch}-${Math.random().toString(36).slice(2, 6)}`;
+
+      if (adminToken) {
+        const res = await adminFetch(
+          `/api/admin/users/${encodeURIComponent(walletEditorTarget.userKey)}/wallet`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              mode: walletMode,
+              amount: parsedAmount,
+              mpin: walletEditorTarget.mpin ?? undefined,
+              note: walletNoteInput.trim() || undefined,
+              txId: adminOpTxId,
+              nowIso: adminOpIso,
+            }),
+          }
+        );
+        const data = (await res.json()) as {
+          ok?: boolean;
+          newBalance?: number;
+          userAccount?: AdminUserHistorySummary;
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          serverUpdated = true;
+          if (typeof data.newBalance === 'number') updatedBalance = data.newBalance;
+          if (data.userAccount) updatedSummary = data.userAccount;
+        } else if (res.status === 404 && hasFirebaseAdmin && cloudTargets.length > 0) {
+          // User resides in Firebase Firestore only (not in local container SQLite)
+          serverErrorMsg = data.error || null;
+        } else {
+          setWalletModalError(data.error || 'Failed to update R-Wallet balance.');
+          return;
+        }
+      }
+
+      if ((isFirebaseCloudOnly || hasFirebaseAdmin) && cloudTargets.length > 0) {
+        const targetBalanceForSync =
+          serverUpdated && typeof updatedBalance === 'number' ? updatedBalance : undefined;
+        let lastCloudBalance: number | null = null;
+        for (const targetDoc of cloudTargets) {
+          const cloudRes = await adminAdjustUserWalletInFirestore({
+            ownerUid: targetDoc.uid,
+            accountKey: targetDoc.accountKey,
+            mode: walletMode,
+            amount: parsedAmount,
+            note: walletNoteInput.trim() || undefined,
+            nowIso: adminOpIso,
+            txId: adminOpTxId,
+            targetBalance: targetBalanceForSync,
+          });
+          lastCloudBalance = cloudRes.newBalance;
+        }
+        if (lastCloudBalance !== null) {
+          updatedBalance = lastCloudBalance;
+        }
+      } else if (isFirebaseCloudOnly && cloudTargets.length === 0) {
+        setWalletModalError('Cannot locate Firebase UID for this user account.');
+        return;
+      } else if (!serverUpdated && serverErrorMsg) {
+        setWalletModalError(serverErrorMsg);
+        return;
+      }
+
+      if (updatedBalance !== null) {
+        const targetKey = walletEditorTarget.userKey.toLowerCase();
+        const targetMpin = walletEditorTarget.mpin;
+        const nowStamp = adminOpIso;
+
+        setUserAccounts((prev) =>
+          mergeAdminUserSummaries(
+            [],
+            prev.map((u) => {
+              const keyMatch = u.userKey.toLowerCase() === targetKey;
+              const mpinMatch = Boolean(targetMpin && u.mpin === targetMpin);
+              if (!keyMatch && !mpinMatch) return u;
+              if (updatedSummary) {
+                return {
+                  ...updatedSummary,
+                  rWalletBalance: updatedBalance as number,
+                };
+              }
+              return {
+                ...u,
+                rWalletBalance: updatedBalance as number,
+                updatedAt: nowStamp,
+              };
+            })
+          )
+        );
+
+        setCloudUsers((prev) =>
+          prev.map((cu) => {
+            const keyMatch = cu.userKey.toLowerCase() === targetKey;
+            const uidMatch = Boolean(matchingCloudUid && cu.uid === matchingCloudUid && keyMatch);
+            const mpinMatch = Boolean(targetMpin && cu.mpin === targetMpin);
+            if (!keyMatch && !uidMatch && !mpinMatch) return cu;
+            return {
+              ...cu,
+              rWalletBalance: updatedBalance as number,
+              updatedAt: nowStamp,
+            };
+          })
+        );
+      }
+
+      let latestCloudUsers: FirestoreAdminUserSummary[] | null = null;
+      if (isFirebaseCloudOnly || hasFirebaseAdmin) {
+        const refreshedCloud = await loadFirebaseAccountData(isFirebaseCloudOnly, true);
+        latestCloudUsers = refreshedCloud?.users ?? null;
+      }
+
+      if (adminToken && activeTab === 'users') {
+        await loadUserAccounts(userAccountsPage, false, latestCloudUsers ?? undefined);
+      } else if (isFirebaseCloudOnly && activeTab === 'users') {
+        if (latestCloudUsers) {
+          await loadUserAccounts(userAccountsPage, false, latestCloudUsers);
+        } else {
+          await loadUserAccounts(userAccountsPage, true);
+        }
+      }
+
+      if (selectedDetail && walletEditorTarget.mpin && selectedDetail.record.mpin === walletEditorTarget.mpin) {
+        if (updatedSummary) {
+          setSelectedDetail({ ...selectedDetail, userAccount: updatedSummary });
+        } else if (isFirebaseCloudOnly && latestCloudUsers) {
+          const matchedUpdated = findMatchingUserSummaryForMpin(
+            walletEditorTarget.mpin,
+            selectedDetail.record,
+            latestCloudUsers
+          );
+          if (matchedUpdated) {
+            setSelectedDetail({ ...selectedDetail, userAccount: matchedUpdated });
+          }
+        } else if (updatedBalance !== null && selectedDetail.userAccount) {
+          setSelectedDetail({
+            ...selectedDetail,
+            userAccount: {
+              ...selectedDetail.userAccount,
+              rWalletBalance: updatedBalance,
+            },
+          });
+        } else {
+          await handleOpenDetail(walletEditorTarget.mpin);
+        }
+      }
+
+      const finalBalLabel =
+        updatedBalance !== null ? `₹${updatedBalance.toLocaleString('en-IN')}` : 'updated';
+      setPanelNotice(
+        `R-Wallet updated for ${walletEditorTarget.userName} (${walletEditorTarget.userKey}): New balance is ${finalBalLabel}.`
+      );
+      setWalletModalError(null);
+      setWalletEditorTarget(null);
+    } catch (err) {
+      setWalletModalError(err instanceof Error ? err.message : 'Unable to update R-Wallet balance.');
+    } finally {
+      setSavingWallet(false);
+    }
+  };
+
   // =========================================================================
   // Admin PIN Authentication Gate (with Firebase Cloud Direct Unlock fallback)
   // =========================================================================
@@ -1513,6 +2075,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
     const authGateLayout = resolveAdminAuthGateLayout({
       serverReachable,
       isWebAdminBuild: isWebAdminMode(),
+      firebaseSignedInAdmin: Boolean(firebaseUser?.emailVerified && isFirebaseAdmin),
     });
     const showServerPinForm =
       authGateLayout.showServerPinByDefault || showServerPinInCloud;
@@ -1727,11 +2290,15 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
             ) : (
               <div className="pt-4 border-t border-slate-200 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-slate-700">Firebase Cloud Admin Access</span>
-                  <span className="font-mono-num text-[11px] text-slate-500">Cloud Ready</span>
+                  <span className="font-semibold text-slate-700">
+                    Firebase Cloud Admin (Permanent Storage)
+                  </span>
+                  <span className="font-mono-num text-[11px] text-[#0066FF] font-semibold">
+                    Recommended
+                  </span>
                 </div>
-                <p className="text-[11px] text-slate-500 leading-relaxed">
-                  Or unlock directly in Firebase Cloud Mode using your authorized Admin Google account.
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  Local server storage resets when cloud preview containers shut down. Sign in with your Admin Google account to store MPINs permanently in Firebase Firestore across restarts and APK devices.
                 </p>
                 <button
                   type="button"
@@ -1953,11 +2520,11 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                   </p>
                   {firebaseUser && isFirebaseAdmin ? (
                     <p className="text-xs text-emerald-700 font-medium">
-                      Signed in as {firebaseUser.email} · Auto-syncing new MPINs &amp; updates to Firestore
+                      Signed in as {firebaseUser.email} · Saving MPINs &amp; updates permanently in Firestore
                     </p>
                   ) : (
-                    <p className="text-xs text-slate-600">
-                      Connect your Admin Google account to sync server MPINs and controls with Firebase Firestore.
+                    <p className="text-xs text-amber-800 font-medium">
+                      Local server storage only — preview containers reset temporary disk on shutdown. Connect your Firebase Admin account so generated MPINs persist permanently in Firestore.
                     </p>
                   )}
                   {firebaseLastSyncNote && (
@@ -1984,7 +2551,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                     {isFirebaseCloudOnly ? (
                       <button
                         type="button"
-                        onClick={() => void loadFirebaseAccountData(true)}
+                        onClick={() => void loadFirebaseAccountData(true, true)}
                         disabled={loadingCloudAccount}
                         className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-xl bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap transition-colors"
                       >
@@ -2040,7 +2607,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void loadStats()}
+                    onClick={() => void loadStats(true)}
                     disabled={loadingStats}
                     className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 whitespace-nowrap"
                   >
@@ -2231,68 +2798,93 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
               </div>
               {isFirebaseCloudOnly && (
                 <p className="text-[11px] text-slate-500">
-                  Firebase Cloud Mode writes each MPIN directly to Firestore (<code className="font-mono-num">mpinCodes</code>) in 400-doc batches so Android APK can claim them immediately (Spark free tier allows ~20,000 writes/day; Blaze tier supports full 1,00,000+ batches).
+                  Firebase Cloud Mode stores up to 1,00,000 MPINs using sharded Firestore storage (<code className="font-mono-num">mpinShards</code> + SHA-256 <code className="font-mono-num">mpinBuckets</code> — ~357 writes total, well within the Spark free tier) so Android APK & web users can claim them immediately.
                 </p>
               )}
 
-              {lastBatchResult && (
-                <div className="pt-4 border-t border-slate-200 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                    <span>
-                      Latest Batch:{' '}
-                      <strong className="font-mono-num text-slate-900">{lastBatchResult.batchId}</strong> ·{' '}
-                      <strong className="font-mono-num text-slate-900">
-                        {formatIndianNumber(lastBatchResult.generatedCount)}
-                      </strong>{' '}
-                      MPINs in{' '}
-                      <strong className="font-mono-num text-slate-900">
-                        {lastBatchResult.durationMs}ms
-                      </strong>
-                    </span>
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('serial')}
-                        className="text-[#0066FF] font-semibold hover:underline"
-                      >
-                        View Serial-Wise MPINs →
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('registry')}
-                        className="text-slate-600 font-semibold hover:underline"
-                      >
-                        Open Registry →
-                      </button>
-                    </div>
-                  </div>
-
-                  <div>
-                    <p className="text-xs font-semibold text-slate-700 mb-2">
-                      Sample Generated MPINs (click to copy for mobile login testing):
-                    </p>
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                      {lastBatchResult.sampleMpins.map((pin) => (
-                        <button
-                          key={pin}
-                          type="button"
-                          onClick={() => copyPin(pin)}
-                          className="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-[#EAF4FF] hover:border-[#84B8F6] transition-colors"
-                        >
-                          <span className="font-mono-num text-sm font-bold text-[#0E1E5B] tabular-nums">
-                            {pin}
+              {(stats === null || stats.totalGenerated > 0) &&
+                (lastBatchResult ||
+                  registryItems.some((item) => item.status === 'Active')) && (() => {
+                  const fallbackPins = registryItems
+                    .filter((item) => item.status === 'Active')
+                    .slice(0, 5)
+                    .map((item) => item.mpin);
+                  const displayPins = lastBatchResult?.sampleMpins.length
+                    ? lastBatchResult.sampleMpins
+                    : fallbackPins;
+                  if (displayPins.length === 0) return null;
+                  return (
+                    <div className="pt-4 border-t border-slate-200 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                        {lastBatchResult ? (
+                          <span>
+                            Latest Batch:{' '}
+                            <strong className="font-mono-num text-slate-900">
+                              {lastBatchResult.batchId}
+                            </strong>{' '}
+                            ·{' '}
+                            <strong className="font-mono-num text-slate-900">
+                              {formatIndianNumber(lastBatchResult.generatedCount)}
+                            </strong>{' '}
+                            MPINs in{' '}
+                            <strong className="font-mono-num text-slate-900">
+                              {lastBatchResult.durationMs}ms
+                            </strong>
                           </span>
-                          {copiedMpin === pin ? (
-                            <Check className="h-3.5 w-3.5 text-emerald-600" />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                        </button>
-                      ))}
+                        ) : (
+                          <span>
+                            Ready Active MPINs ·{' '}
+                            <strong className="font-mono-num text-slate-900">
+                              {formatIndianNumber(stats?.activeCount ?? fallbackPins.length)}
+                            </strong>{' '}
+                            unclaimed MPINs available
+                          </span>
+                        )}
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('serial')}
+                            className="text-[#0066FF] font-semibold hover:underline"
+                          >
+                            View Serial-Wise MPINs →
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('registry')}
+                            className="text-slate-600 font-semibold hover:underline"
+                          >
+                            Open Registry →
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <p className="text-xs font-semibold text-slate-700 mb-2">
+                          Sample Generated MPINs (click to copy for mobile login testing):
+                        </p>
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                          {displayPins.map((pin, idx) => (
+                            <button
+                              key={`${pin}-${idx}`}
+                              type="button"
+                              onClick={() => copyPin(pin)}
+                              className="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-[#EAF4FF] hover:border-[#84B8F6] transition-colors"
+                            >
+                              <span className="font-mono-num text-sm font-bold text-[#0E1E5B] tabular-nums">
+                                {pin}
+                              </span>
+                              {copiedMpin === pin ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5 text-slate-400" />
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
-              )}
+                  );
+                })()}
             </section>
 
             {/* Quick Registry Preview */}
@@ -2941,7 +3533,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => void loadUserAccounts(1)}
+                  onClick={() => void loadUserAccounts(1, true)}
                   className="min-h-[40px] px-4 rounded-xl bg-[#0066FF] hover:bg-[#0052CC] text-white text-xs font-semibold"
                 >
                   Search / Refresh
@@ -2974,8 +3566,11 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {userAccounts.map((u) => (
-                      <tr key={u.userKey} className="hover:bg-slate-50">
+                    {userAccounts.map((u, idx) => (
+                      <tr
+                        key={`${u.userKey || 'user'}-${(u as { uid?: string }).uid || 'local'}-${idx}`}
+                        className="hover:bg-slate-50"
+                      >
                         <td className="py-2.5 pr-3 font-mono-num text-slate-600 whitespace-nowrap">
                           {u.userKey}
                         </td>
@@ -3001,17 +3596,34 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                           {formatDateTime(u.updatedAt)}
                         </td>
                         <td className="py-2.5 pl-3 text-right whitespace-nowrap">
-                          {u.mpin ? (
+                          <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => void handleOpenDetail(u.mpin as string)}
-                              className="px-2.5 py-1 rounded-lg border border-[#84B8F6] bg-[#EAF4FF] hover:bg-[#DCEBFF] text-[#0052CC] font-semibold"
+                              onClick={() =>
+                                openWalletEditor({
+                                  userKey: u.userKey,
+                                  userName: u.userName,
+                                  userMobile: u.userMobile,
+                                  mpin: u.mpin,
+                                  currentBalance: u.rWalletBalance,
+                                  uid: (u as { uid?: string }).uid,
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold inline-flex items-center gap-1"
                             >
-                              View History
+                              <Wallet className="h-3 w-3" />
+                              Wallet
                             </button>
-                          ) : (
-                            '—'
-                          )}
+                            {u.mpin && (
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenDetail(u.mpin as string)}
+                                className="px-2.5 py-1 rounded-lg border border-[#84B8F6] bg-[#EAF4FF] hover:bg-[#DCEBFF] text-[#0052CC] font-semibold"
+                              >
+                                View History
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -3203,7 +3815,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                     <>
                       <button
                         type="button"
-                        onClick={() => void loadFirebaseAccountData(isFirebaseCloudOnly)}
+                        onClick={() => void loadFirebaseAccountData(isFirebaseCloudOnly, true)}
                         disabled={loadingCloudAccount}
                         className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-xl bg-[#0066FF] hover:bg-[#0052CC] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap"
                       >
@@ -3324,7 +3936,7 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                   </div>
                 ) : cloudUsers.length === 0 ? (
                   <div className="py-10 text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-xl">
-                    No user accounts stored in Firestore yet. Users appear here automatically once they connect Google Sign-In and log in with an MPIN.
+                    No user accounts stored in Firestore yet. Users appear here automatically once they log in with an MPIN on Web or APK.
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -3337,14 +3949,14 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                           <th className="py-2.5 px-3">Bound MPIN</th>
                           <th className="py-2.5 px-3 text-right">R-Wallet</th>
                           <th className="py-2.5 px-3 text-right">Bookings</th>
-                          <th className="py-2.5 px-3">Google Email</th>
+                          <th className="py-2.5 px-3">Firebase Auth / Device</th>
                           <th className="py-2.5 px-3">Last Synced</th>
                           <th className="py-2.5 pl-3 text-right">History</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {cloudUsers.map((u) => (
-                          <tr key={`${u.uid}-${u.userKey}`} className="hover:bg-slate-50">
+                        {cloudUsers.map((u, idx) => (
+                          <tr key={`${u.uid}-${u.userKey}-${idx}`} className="hover:bg-slate-50">
                             <td className="py-2.5 pr-3 font-mono-num text-slate-600 whitespace-nowrap">
                               {u.userKey}
                             </td>
@@ -3364,23 +3976,42 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                               {u.bookingsCount}
                             </td>
                             <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
-                              {u.email || '—'}
+                              {u.email && !u.email.endsWith('@railone.user')
+                                ? u.email
+                                : 'Anonymous APK Session'}
                             </td>
                             <td className="py-2.5 px-3 font-mono-num text-slate-500 tabular-nums whitespace-nowrap">
                               {formatDateTime(u.updatedAt)}
                             </td>
                             <td className="py-2.5 pl-3 text-right whitespace-nowrap">
-                              {u.mpin ? (
+                              <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => void handleOpenDetail(u.mpin as string)}
-                                  className="px-2.5 py-1 rounded-lg border border-[#84B8F6] bg-[#EAF4FF] hover:bg-[#DCEBFF] text-[#0052CC] font-semibold"
+                                  onClick={() =>
+                                    openWalletEditor({
+                                      userKey: u.userKey,
+                                      userName: u.userName,
+                                      userMobile: u.userMobile,
+                                      mpin: u.mpin,
+                                      currentBalance: u.rWalletBalance,
+                                      uid: u.uid,
+                                    })
+                                  }
+                                  className="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold inline-flex items-center gap-1"
                                 >
-                                  View History
+                                  <Wallet className="h-3 w-3" />
+                                  Wallet
                                 </button>
-                              ) : (
-                                '—'
-                              )}
+                                {u.mpin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleOpenDetail(u.mpin as string)}
+                                    className="px-2.5 py-1 rounded-lg border border-[#84B8F6] bg-[#EAF4FF] hover:bg-[#DCEBFF] text-[#0052CC] font-semibold"
+                                  >
+                                    View History
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -3551,8 +4182,8 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
 
               <p className="text-xs text-slate-600">
                 {firebaseUser && isFirebaseAdmin
-                  ? `Connected as ${firebaseUser.email}. New MPIN batches (up to 2,000 per batch), status changes, clears, and device lock updates automatically mirror to Firebase Firestore alongside the Admin PIN database.`
-                  : 'Admin Panel login remains protected by your 6-character Admin PIN. Connect your authorized Google Admin account here to enable two-way Firebase Firestore backup & sync.'}
+                  ? `Connected as ${firebaseUser.email}. New MPIN batches, status changes, clears, and device lock updates automatically mirror to Firebase Firestore alongside the Admin PIN database.`
+                  : 'Admin Panel login remains protected by your 6-character Admin PIN. Connect your authorized Google Admin account here to store MPINs permanently in Firebase Firestore across server restarts.'}
               </p>
               {firebaseSyncError && (
                 <p className="text-xs font-medium text-rose-700">{firebaseSyncError}</p>
@@ -3717,11 +4348,31 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 </div>
 
                 <div className="grid grid-cols-3 gap-2 text-xs">
-                  <div className="border border-slate-200 rounded-xl p-2.5">
-                    <p className="text-slate-500 text-[11px]">R-Wallet Balance</p>
-                    <p className="font-mono-num font-bold text-emerald-700 mt-0.5 tabular-nums">
-                      ₹{selectedDetail.userAccount.rWalletBalance.toLocaleString('en-IN')}
-                    </p>
+                  <div className="border border-slate-200 rounded-xl p-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-slate-500 text-[11px]">R-Wallet Balance</p>
+                      <p className="font-mono-num font-bold text-emerald-700 mt-0.5 tabular-nums">
+                        ₹{selectedDetail.userAccount.rWalletBalance.toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ua = selectedDetail.userAccount;
+                        if (!ua) return;
+                        openWalletEditor({
+                          userKey: ua.userKey,
+                          userName: ua.userName,
+                          userMobile: ua.userMobile,
+                          mpin: ua.mpin || selectedDetail.record.mpin,
+                          currentBalance: ua.rWalletBalance,
+                          uid: (ua as { uid?: string }).uid,
+                        });
+                      }}
+                      className="px-2 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold shrink-0"
+                    >
+                      Set / Add
+                    </button>
                   </div>
                   <div className="border border-slate-200 rounded-xl p-2.5">
                     <p className="text-slate-500 text-[11px]">Total Bookings</p>
@@ -3741,9 +4392,9 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                   <div className="space-y-1.5">
                     <p className="text-[11px] font-semibold text-slate-600">Recent Ticket Bookings</p>
                     <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                      {selectedDetail.userAccount.recentBookings.map((bk) => (
+                      {selectedDetail.userAccount.recentBookings.map((bk, idx) => (
                         <div
-                          key={bk.id}
+                          key={`${bk.id}-${idx}`}
                           className="flex items-center justify-between gap-2 text-[11px] border border-slate-100 rounded-lg px-2.5 py-1.5 bg-slate-50/70"
                         >
                           <div className="min-w-0">
@@ -3767,9 +4418,9 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                   <div className="space-y-1.5">
                     <p className="text-[11px] font-semibold text-slate-600">Recent Wallet Transactions</p>
                     <div className="space-y-1 max-h-28 overflow-y-auto">
-                      {selectedDetail.userAccount.recentWalletTransactions.map((tx) => (
+                      {selectedDetail.userAccount.recentWalletTransactions.map((tx, idx) => (
                         <div
-                          key={tx.id}
+                          key={`${tx.id}-${idx}`}
                           className="flex items-center justify-between gap-2 text-[11px] border border-slate-100 rounded-lg px-2.5 py-1.5"
                         >
                           <span className="text-slate-700 truncate">{tx.title}</span>
@@ -3794,9 +4445,9 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
                 <p className="text-xs text-slate-500">No verification attempts yet for this MPIN.</p>
               ) : (
                 <div className="space-y-1.5 max-h-44 overflow-y-auto">
-                  {selectedDetail.logs.map((log) => (
+                  {selectedDetail.logs.map((log, idx) => (
                     <div
-                      key={log.id}
+                      key={`${log.id}-${idx}`}
                       className="flex items-center justify-between gap-2 text-[11px] border border-slate-100 rounded-lg px-2.5 py-2"
                     >
                       <div>
@@ -3818,6 +4469,188 @@ export function AdminPanelView({ onBackToApp }: AdminPanelViewProps) {
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Admin-Only Set / Add User R-Wallet Balance Modal */}
+      {walletEditorTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Admin R-Wallet Balance Control"
+          className="fixed inset-0 z-[60] bg-slate-950/55 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleSaveAdminWallet}
+            className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-slate-200"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Wallet className="h-4 w-4 text-emerald-700" />
+                  Admin R-Wallet Balance Control
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {walletEditorTarget.userName} ·{' '}
+                  <span className="font-mono-num">{walletEditorTarget.userKey}</span>
+                  {walletEditorTarget.mpin ? ` · MPIN ${walletEditorTarget.mpin}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWalletEditorTarget(null)}
+                aria-label="Close wallet editor"
+                className="h-8 w-8 rounded-full border border-slate-200 flex items-center justify-center text-slate-500 hover:bg-slate-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 flex items-center justify-between text-xs">
+              <span className="text-slate-600 font-medium">Current Wallet Balance</span>
+              <span className="font-mono-num font-bold text-slate-900 text-sm tabular-nums">
+                ₹{walletEditorTarget.currentBalance.toLocaleString('en-IN')}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setWalletMode('add');
+                  setWalletAmountInput('500');
+                }}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                  walletMode === 'add'
+                    ? 'bg-white text-[#0066FF] shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Add Balance (+ ₹)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWalletMode('set');
+                  setWalletAmountInput(String(walletEditorTarget.currentBalance));
+                }}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                  walletMode === 'set'
+                    ? 'bg-white text-[#0066FF] shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Set Exact Balance (₹)
+              </button>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2">
+              {(walletMode === 'add'
+                ? ['500', '1000', '2500', '5000']
+                : ['0', '5001', '10000', '25000']
+              ).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setWalletAmountInput(preset)}
+                  className={`min-h-[36px] rounded-lg border text-xs font-semibold font-mono-num ${
+                    walletAmountInput === preset
+                      ? 'border-[#0066FF] bg-[#EAF4FF] text-[#0066FF]'
+                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {walletMode === 'add' ? `+₹${preset}` : `₹${preset}`}
+                </button>
+              ))}
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-wallet-amount"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                {walletMode === 'add' ? 'Amount to Add (₹)' : 'New Exact Wallet Balance (₹)'}
+              </label>
+              <input
+                id="admin-wallet-amount"
+                type="number"
+                min={walletMode === 'add' ? 1 : 0}
+                max={1000000}
+                step="0.01"
+                required
+                value={walletAmountInput}
+                onChange={(e) => setWalletAmountInput(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 font-mono-num text-sm font-bold text-slate-900 focus:outline-none focus:border-[#0066FF]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-wallet-note"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                Passbook Note (Optional)
+              </label>
+              <input
+                id="admin-wallet-note"
+                type="text"
+                maxLength={120}
+                value={walletNoteInput}
+                onChange={(e) => setWalletNoteInput(e.target.value)}
+                placeholder={
+                  walletMode === 'add' ? 'Admin R-Wallet Credit' : 'Admin Wallet Balance Update'
+                }
+                className="w-full min-h-[40px] rounded-xl border border-slate-300 px-3 text-xs text-slate-800 focus:outline-none focus:border-[#0066FF]"
+              />
+            </div>
+
+            <div className="flex items-center justify-between text-xs bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5 text-emerald-800">
+              <span className="font-medium">Resulting User Balance</span>
+              <span className="font-mono-num font-bold tabular-nums">
+                ₹
+                {Math.max(
+                  0,
+                  Math.min(
+                    1_000_000,
+                    walletMode === 'add'
+                      ? walletEditorTarget.currentBalance + (Number(walletAmountInput) || 0)
+                      : Number(walletAmountInput) || 0
+                  )
+                ).toLocaleString('en-IN')}
+              </span>
+            </div>
+
+            {walletModalError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800"
+              >
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{walletModalError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setWalletEditorTarget(null)}
+                className="min-h-[40px] px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingWallet}
+                className="min-h-[40px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+              >
+                {savingWallet
+                  ? 'Saving...'
+                  : walletMode === 'add'
+                    ? `Add ₹${(Number(walletAmountInput) || 0).toLocaleString('en-IN')}`
+                    : `Set ₹${(Number(walletAmountInput) || 0).toLocaleString('en-IN')}`}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

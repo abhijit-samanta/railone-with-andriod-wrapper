@@ -11,7 +11,6 @@ interface HomeViewProps {
   suburbanRouteCount?: number;
   onNavigate: (screen: ActiveScreen) => void;
   onSearchStationFromHome?: (query: string) => void;
-  onOpenWalletTopup: () => void;
   onBookAgain?: (booking: BookingRecord) => void;
   onViewUpcomingDetails?: (booking: BookingRecord) => void;
 }

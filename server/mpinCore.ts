@@ -462,9 +462,179 @@ function summarizeUserAccount(acc: StoredUserAccountRecord): UserAccountHistoryS
   };
 }
 
+export const DEFAULT_USER_WALLET_BALANCE = 5001;
+export const MAX_ADMIN_WALLET_BALANCE = 1_000_000;
+
+export function enforceUserSnapshotWalletPolicy(
+  previousSnapshot: Record<string, unknown> | null,
+  incomingSnapshot: Record<string, unknown>,
+  defaultInitialBalance = DEFAULT_USER_WALLET_BALANCE,
+  clientBaseWalletBalance?: number | null
+): Record<string, unknown> {
+  const prevProfile =
+    previousSnapshot?.profile &&
+    typeof previousSnapshot.profile === 'object' &&
+    !Array.isArray(previousSnapshot.profile)
+      ? (previousSnapshot.profile as Record<string, unknown>)
+      : null;
+
+  const incomingProfileRaw =
+    incomingSnapshot.profile &&
+    typeof incomingSnapshot.profile === 'object' &&
+    !Array.isArray(incomingSnapshot.profile)
+      ? (incomingSnapshot.profile as Record<string, unknown>)
+      : {};
+
+  const prevBalanceRaw = prevProfile
+    ? Number(prevProfile.rWalletBalance ?? defaultInitialBalance)
+    : defaultInitialBalance;
+  const prevBalance = Number.isFinite(prevBalanceRaw)
+    ? Math.max(0, Math.min(MAX_ADMIN_WALLET_BALANCE, prevBalanceRaw))
+    : defaultInitialBalance;
+
+  const rawIncomingBal = Number(incomingProfileRaw.rWalletBalance ?? prevBalance);
+  const incomingBal = Number.isFinite(rawIncomingBal) ? Math.max(0, rawIncomingBal) : prevBalance;
+
+  let legitimateRefundAllowance = 0;
+  if (previousSnapshot) {
+    const prevBookings = Array.isArray(previousSnapshot.bookings) ? previousSnapshot.bookings : [];
+    const nextBookings = Array.isArray(incomingSnapshot.bookings) ? incomingSnapshot.bookings : [];
+    const prevById = new Map<string, Record<string, unknown>>();
+    for (const raw of prevBookings) {
+      if (raw && typeof raw === 'object') {
+        const b = raw as Record<string, unknown>;
+        if (typeof b.id === 'string' && b.id) prevById.set(b.id, b);
+      }
+    }
+    for (const raw of nextBookings) {
+      if (!raw || typeof raw !== 'object') continue;
+      const b = raw as Record<string, unknown>;
+      const id = typeof b.id === 'string' ? b.id : '';
+      const nextStatus = String(b.status ?? '');
+      if (!id || (nextStatus !== 'Cancelled' && nextStatus !== 'Refunded')) continue;
+      const prevMatch = prevById.get(id);
+      if (!prevMatch) continue;
+      const prevStatus = String(prevMatch.status ?? '');
+      if (prevStatus !== 'Cancelled' && prevStatus !== 'Refunded') {
+        const refundAmt = Number(b.refundAmount ?? prevMatch.fare ?? b.fare ?? 0);
+        if (Number.isFinite(refundAmt) && refundAmt > 0) {
+          legitimateRefundAllowance += Math.min(50_000, refundAmt);
+        }
+      }
+    }
+  }
+
+  let safeBalance: number;
+  const rawIncomingTx = Array.isArray(incomingSnapshot.walletTransactions)
+    ? incomingSnapshot.walletTransactions
+    : [];
+  const prevTx = Array.isArray(previousSnapshot?.walletTransactions)
+    ? previousSnapshot.walletTransactions
+    : [];
+  const prevAdminTxIds = new Set(
+    prevTx
+      .filter((t) => {
+        if (!t || typeof t !== 'object') return false;
+        const obj = t as Record<string, unknown>;
+        const id = String(obj.id ?? '');
+        const category = String(obj.category ?? '');
+        return category === 'Admin Adjustment' || id.startsWith('wt-adm-');
+      })
+      .map((t) => String((t as Record<string, unknown>).id ?? ''))
+      .filter(Boolean)
+  );
+  let mergedTransactions = rawIncomingTx.filter((t) => {
+    if (!t || typeof t !== 'object') return false;
+    const obj = t as Record<string, unknown>;
+    const id = String(obj.id ?? '');
+    const category = String(obj.category ?? '');
+    const isAdminEntry = category === 'Admin Adjustment' || id.startsWith('wt-adm-');
+    return !isAdminEntry || (id !== '' && prevAdminTxIds.has(id));
+  });
+
+  if (
+    previousSnapshot &&
+    typeof clientBaseWalletBalance === 'number' &&
+    Number.isFinite(clientBaseWalletBalance)
+  ) {
+    const clientBase = Math.max(0, Math.min(MAX_ADMIN_WALLET_BALANCE, clientBaseWalletBalance));
+    const rawDelta = incomingBal - clientBase;
+    const boundedDelta = Math.min(rawDelta, legitimateRefundAllowance);
+    safeBalance = Number(
+      Math.max(0, Math.min(MAX_ADMIN_WALLET_BALANCE, prevBalance + boundedDelta)).toFixed(2)
+    );
+
+    if (Math.abs(prevBalance - clientBase) > 0.001) {
+      const incomingIds = new Set(
+        mergedTransactions
+          .map((t) => (t && typeof t === 'object' ? String((t as Record<string, unknown>).id ?? '') : ''))
+          .filter(Boolean)
+      );
+      const missingAdminTx = prevTx.filter((t) => {
+        if (!t || typeof t !== 'object') return false;
+        const obj = t as Record<string, unknown>;
+        const id = String(obj.id ?? '');
+        const category = String(obj.category ?? '');
+        return Boolean(id && category === 'Admin Adjustment' && !incomingIds.has(id));
+      });
+      if (missingAdminTx.length > 0) {
+        mergedTransactions = [...missingAdminTx, ...mergedTransactions].slice(0, 300);
+      }
+    }
+  } else {
+    const maxAllowedBalance = Number((prevBalance + legitimateRefundAllowance).toFixed(2));
+    safeBalance = Number(
+      Math.max(0, Math.min(incomingBal, maxAllowedBalance, MAX_ADMIN_WALLET_BALANCE)).toFixed(2)
+    );
+  }
+
+  const sanitizedProfile: Record<string, unknown> = {
+    ...incomingProfileRaw,
+    rWalletBalance: safeBalance,
+  };
+  if (
+    prevProfile &&
+    typeof prevProfile.adminWalletUpdatedAt === 'string' &&
+    prevProfile.adminWalletUpdatedAt.trim()
+  ) {
+    sanitizedProfile.adminWalletUpdatedAt = prevProfile.adminWalletUpdatedAt.trim();
+  } else {
+    delete sanitizedProfile.adminWalletUpdatedAt;
+  }
+
+  return {
+    ...incomingSnapshot,
+    profile: sanitizedProfile,
+    walletTransactions: mergedTransactions,
+  };
+}
+
+export interface AdminAdjustWalletInput {
+  userKey?: string;
+  mpin?: string;
+  mode: 'set' | 'add';
+  amount: number;
+  note?: string;
+  nowIso?: string;
+  txId?: string;
+  targetBalance?: number;
+}
+
+export interface AdminAdjustWalletResult {
+  ok: boolean;
+  statusCode: number;
+  error?: string;
+  previousBalance?: number;
+  newBalance?: number;
+  adminWalletUpdatedAt?: string;
+  txId?: string;
+  userAccount?: UserAccountHistorySummary;
+}
+
 export class MpinDatabase {
   private readonly db: DatabaseSync;
   private readonly isMemoryDb: boolean;
+  private closed = false;
 
   constructor(dbFilePath: string) {
     this.isMemoryDb = dbFilePath === ':memory:';
@@ -476,8 +646,8 @@ export class MpinDatabase {
     this.initSchema();
   }
 
-  private checkpointWal(): void {
-    if (this.isMemoryDb) return;
+  checkpointWal(): void {
+    if (this.isMemoryDb || this.closed) return;
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     } catch {
@@ -592,6 +762,9 @@ export class MpinDatabase {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.checkpointWal();
+    this.closed = true;
     this.db.close();
   }
 
@@ -611,6 +784,7 @@ export class MpinDatabase {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
       )
       .run(key, value, now);
+    this.checkpointWal();
   }
 
   getEnforceDeviceLock(): boolean {
@@ -619,6 +793,11 @@ export class MpinDatabase {
 
   setEnforceDeviceLock(enabled: boolean): void {
     this.setConfig('enforce_device_lock', enabled ? 'true' : 'false');
+  }
+
+  getClearedAllAt(): string | null {
+    const val = this.getConfig('mpins_cleared_all_at');
+    return val && val.trim().length > 0 ? val.trim() : null;
   }
 
   getAdminAuthMode(envAdminMpin?: string): AdminAuthMode {
@@ -667,6 +846,7 @@ export class MpinDatabase {
         .prepare('INSERT INTO admin_config (key, value, updated_at) VALUES (?, ?, ?)')
         .run('admin_mpin_hash', hashed, now);
       this.db.exec('COMMIT');
+      this.checkpointWal();
       return { ok: true, error: null };
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -1018,6 +1198,7 @@ export class MpinDatabase {
           attemptedAt: nowIso,
         });
         this.db.exec('COMMIT');
+        this.checkpointWal();
         return {
           ok: false,
           statusCode: 403,
@@ -1318,6 +1499,7 @@ export class MpinDatabase {
       this.db.prepare('UPDATE mpins SET device_locked = ? WHERE mpin = ?').run(nextLocked, clean);
     }
 
+    this.checkpointWal();
     const updated = this.db.prepare('SELECT * FROM mpins WHERE mpin = ?').get(clean) as unknown as SqliteMpinRow;
     return mapMpinRow(updated);
   }
@@ -1449,6 +1631,13 @@ export class MpinDatabase {
         deletedLogs = Number(logCountRow?.cnt ?? 0);
 
         this.db.exec('DELETE FROM mpins; DELETE FROM login_audit_logs;');
+        this.db
+          .prepare(
+            `INSERT INTO admin_config (key, value, updated_at)
+             VALUES ('mpins_cleared_all_at', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+          )
+          .run(new Date().toISOString(), new Date().toISOString());
         try {
           this.db.exec(
             "DELETE FROM sqlite_sequence WHERE name IN ('mpins', 'login_audit_logs');"
@@ -1605,6 +1794,7 @@ export class MpinDatabase {
     this.db
       .prepare('UPDATE mpins SET bound_user_key = COALESCE(bound_user_key, ?) WHERE mpin = ?')
       .run(cleanKey, cleanMpin);
+    this.checkpointWal();
   }
 
   listUserAccounts(params?: {
@@ -1690,8 +1880,9 @@ export class MpinDatabase {
     userMobile: string;
     mpin?: string | null;
     snapshot: Record<string, unknown>;
+    baseWalletBalance?: number | null;
     nowIso?: string;
-  }): { updatedAt: string } {
+  }): { updatedAt: string; snapshot: Record<string, unknown> } {
     const cleanKey = params.userKey.trim().toLowerCase();
     if (!cleanKey) {
       throw new Error('User key is required.');
@@ -1700,7 +1891,15 @@ export class MpinDatabase {
     const cleanMobile = params.userMobile.replace(/\D/g, '');
     const cleanMpin = params.mpin && isValidMpinFormat(params.mpin) ? params.mpin.trim() : null;
     const updatedAt = params.nowIso ?? new Date().toISOString();
-    const snapshotJson = JSON.stringify(params.snapshot);
+
+    const existingAccount = this.getUserAccount(cleanKey);
+    const sanitizedSnapshot = enforceUserSnapshotWalletPolicy(
+      existingAccount?.snapshot ?? null,
+      params.snapshot,
+      DEFAULT_USER_WALLET_BALANCE,
+      params.baseWalletBalance
+    );
+    const snapshotJson = JSON.stringify(sanitizedSnapshot);
 
     this.db
       .prepare(
@@ -1722,7 +1921,177 @@ export class MpinDatabase {
     }
 
     this.checkpointWal();
-    return { updatedAt };
+    return { updatedAt, snapshot: sanitizedSnapshot };
+  }
+
+  adminAdjustUserWallet(params: AdminAdjustWalletInput): AdminAdjustWalletResult {
+    const mode = params.mode;
+    if (mode !== 'set' && mode !== 'add') {
+      return { ok: false, statusCode: 400, error: 'Wallet mode must be "set" or "add".' };
+    }
+    const amount = Number(params.amount);
+    if (!Number.isFinite(amount)) {
+      return { ok: false, statusCode: 400, error: 'Valid numeric wallet amount is required.' };
+    }
+    if (mode === 'set' && (amount < 0 || amount > MAX_ADMIN_WALLET_BALANCE)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: `Wallet balance must be between ₹0 and ₹${MAX_ADMIN_WALLET_BALANCE.toLocaleString('en-IN')}.`,
+      };
+    }
+    if (mode === 'add' && (amount <= 0 || amount > MAX_ADMIN_WALLET_BALANCE)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: `Amount to add must be greater than ₹0 and at most ₹${MAX_ADMIN_WALLET_BALANCE.toLocaleString('en-IN')}.`,
+      };
+    }
+
+    const cleanKey = (params.userKey ?? '').trim().toLowerCase();
+    const cleanMpin = (params.mpin ?? '').trim();
+    const nowIso = params.nowIso ?? new Date().toISOString();
+
+    let account =
+      (cleanKey ? this.getUserAccount(cleanKey) : null) ??
+      (cleanMpin && isValidMpinFormat(cleanMpin) ? this.getUserAccountByMpin(cleanMpin) : null);
+
+    if (!account && cleanMpin && isValidMpinFormat(cleanMpin)) {
+      const mpinRow = this.db
+        .prepare('SELECT * FROM mpins WHERE mpin = ?')
+        .get(cleanMpin) as SqliteMpinRow | undefined;
+      if (mpinRow && mpinRow.bound_user_key) {
+        this.ensureUserAccountInitialized({
+          userKey: mpinRow.bound_user_key,
+          userName: mpinRow.bound_user_name || 'RailOne User',
+          userMobile: mpinRow.bound_user_mobile || '',
+          mpin: mpinRow.mpin,
+          nowIso,
+        });
+        account = this.getUserAccount(mpinRow.bound_user_key);
+      }
+    }
+
+    if (!account) {
+      return { ok: false, statusCode: 404, error: 'User account not found.' };
+    }
+
+    const existingSnap = account.snapshot ?? {};
+    const existingProfile =
+      existingSnap.profile &&
+      typeof existingSnap.profile === 'object' &&
+      !Array.isArray(existingSnap.profile)
+        ? (existingSnap.profile as Record<string, unknown>)
+        : {};
+    const existingTx = Array.isArray(existingSnap.walletTransactions)
+      ? existingSnap.walletTransactions
+      : [];
+
+    const prevBalanceRaw = Number(existingProfile.rWalletBalance ?? DEFAULT_USER_WALLET_BALANCE);
+    const previousBalance = Number.isFinite(prevBalanceRaw)
+      ? Number(Math.max(0, prevBalanceRaw).toFixed(2))
+      : DEFAULT_USER_WALLET_BALANCE;
+
+    const hasExplicitTarget =
+      typeof params.targetBalance === 'number' &&
+      Number.isFinite(params.targetBalance) &&
+      params.targetBalance >= 0 &&
+      params.targetBalance <= MAX_ADMIN_WALLET_BALANCE;
+    const computedNext = hasExplicitTarget
+      ? Number(params.targetBalance)
+      : mode === 'set'
+        ? amount
+        : previousBalance + amount;
+    const newBalance = Number(
+      Math.max(0, Math.min(MAX_ADMIN_WALLET_BALANCE, computedNext)).toFixed(2)
+    );
+    const delta = Number((newBalance - previousBalance).toFixed(2));
+
+    const parsedNowMs = Date.parse(nowIso);
+    const nowEpochMs = Number.isFinite(parsedNowMs) && parsedNowMs > 0 ? parsedNowMs : Date.now();
+    const nowDate = new Date(nowEpochMs);
+    const dateLabel = Number.isNaN(nowDate.getTime())
+      ? 'Today'
+      : nowDate.toLocaleDateString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        });
+    const timeLabel = Number.isNaN(nowDate.getTime())
+      ? 'Now'
+      : nowDate.toLocaleString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
+        });
+
+    const cleanTxId =
+      typeof params.txId === 'string' && /^wt-adm-[A-Za-z0-9_-]{6,60}$/.test(params.txId.trim())
+        ? params.txId.trim()
+        : `wt-adm-${nowEpochMs}-${Math.random().toString(36).slice(2, 6)}`;
+    const noteClean = (params.note ?? '').trim().slice(0, 120);
+    const nextTransactions =
+      delta !== 0
+        ? [
+            {
+              id: cleanTxId,
+              title:
+                noteClean ||
+                (mode === 'add' ? 'Admin R-Wallet Credit' : 'Admin Wallet Balance Update'),
+              amount: Math.abs(delta),
+              type: delta >= 0 ? 'credit' : 'debit',
+              date: dateLabel,
+              refId: `ADM${Math.floor(1000000000 + Math.random() * 9000000000)}`,
+              category: 'Admin Adjustment',
+              timeLabel,
+              remarks:
+                mode === 'add'
+                  ? 'Credited by Admin'
+                  : `Balance set to ₹${newBalance.toFixed(2)} by Admin`,
+              isRefund: false,
+            },
+            ...existingTx,
+          ].slice(0, 300)
+        : existingTx.slice(0, 300);
+
+    const nextSnapshot: Record<string, unknown> = {
+      ...existingSnap,
+      profile: {
+        ...existingProfile,
+        name: existingProfile.name ?? account.userName,
+        userId: existingProfile.userId ?? account.userKey,
+        mobile: existingProfile.mobile ?? account.userMobile,
+        rWalletBalance: newBalance,
+        mpinSet: existingProfile.mpinSet ?? Boolean(account.mpin),
+        isGuest: false,
+        adminWalletUpdatedAt: nowIso,
+      },
+      bookings: Array.isArray(existingSnap.bookings) ? existingSnap.bookings : [],
+      savedPassengers: Array.isArray(existingSnap.savedPassengers)
+        ? existingSnap.savedPassengers
+        : [],
+      walletTransactions: nextTransactions,
+      complaints: Array.isArray(existingSnap.complaints) ? existingSnap.complaints : [],
+      feedbacks: Array.isArray(existingSnap.feedbacks) ? existingSnap.feedbacks : [],
+    };
+
+    this.db
+      .prepare('UPDATE user_accounts SET snapshot_json = ?, updated_at = ? WHERE user_key = ?')
+      .run(JSON.stringify(nextSnapshot), nowIso, account.userKey);
+
+    this.checkpointWal();
+    const updatedAccount = this.getUserAccount(account.userKey);
+    return {
+      ok: true,
+      statusCode: 200,
+      previousBalance,
+      newBalance,
+      adminWalletUpdatedAt: nowIso,
+      txId: cleanTxId,
+      userAccount: updatedAccount ? summarizeUserAccount(updatedAccount) : undefined,
+    };
   }
 
   resumeVerifiedUserSession(params: {
@@ -1933,5 +2302,57 @@ export class MpinDatabase {
     }
 
     return { importedCount, updatedCount };
+  }
+
+  exportCompactPool(): Array<{
+    serialNumber: number;
+    mpin: string;
+    batchId: string;
+    generatedAt: string;
+    expiresAt: string;
+    status: MpinStatus;
+    deviceLocked: boolean;
+    totalLoginCount: number;
+    failedAttempts: number;
+    boundUserName: string | null;
+    boundUserMobile: string | null;
+    boundUserKey: string | null;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, mpin, batch_id, generated_at, expires_at, status, device_locked,
+                total_login_count, failed_attempts, bound_user_name, bound_user_mobile, bound_user_key
+         FROM mpins
+         ORDER BY id ASC`
+      )
+      .all() as Array<{
+      id: number;
+      mpin: string;
+      batch_id: string;
+      generated_at: string;
+      expires_at: string | null;
+      status: string;
+      device_locked: number;
+      total_login_count: number;
+      failed_attempts: number;
+      bound_user_name: string | null;
+      bound_user_mobile: string | null;
+      bound_user_key: string | null;
+    }>;
+
+    return rows.map((r) => ({
+      serialNumber: Number(r.id),
+      mpin: String(r.mpin),
+      batchId: String(r.batch_id || 'BATCH'),
+      generatedAt: String(r.generated_at || ''),
+      expiresAt: r.expires_at ? String(r.expires_at) : '',
+      status: (r.status as MpinStatus) || 'Active',
+      deviceLocked: Boolean(r.device_locked),
+      totalLoginCount: Number(r.total_login_count || 0),
+      failedAttempts: Number(r.failed_attempts || 0),
+      boundUserName: r.bound_user_name ? String(r.bound_user_name) : null,
+      boundUserMobile: r.bound_user_mobile ? String(r.bound_user_mobile) : null,
+      boundUserKey: r.bound_user_key ? String(r.bound_user_key) : null,
+    }));
   }
 }

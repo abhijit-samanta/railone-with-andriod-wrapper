@@ -241,4 +241,5 @@ export interface UserProfile {
   country?: string;
   divyangjanFlowEnabled?: boolean;
   aadhaarNumber?: string;
+  adminWalletUpdatedAt?: string;
 }

@@ -8,19 +8,14 @@ import {
   User,
   X,
 } from 'lucide-react';
-import {
-  auth,
-  getFirestoreConnectionStatus,
-  signInWithGoogle,
-  signOutFirebase,
-  subscribeFirestoreStatus,
-  type FirestoreConnectionStatus,
-} from './lib/firebase';
+import { auth, ensureAnonymousFirebaseUser } from './lib/firebase';
 import { apiUrl } from './lib/apiClient';
 import {
   checkMpinStatusInFirestore,
   loadAllUserAccountsFromFirestore,
+  loadUserAccountFromFirestore,
   saveUserAccountToFirestore,
+  subscribeUserAccountInFirestore,
   verifyAndClaimMpinInFirestore,
 } from './lib/railFirestore';
 import { AdminPanelView } from './components/AdminPanelView';
@@ -69,6 +64,7 @@ import {
   submitMpinLogin,
   switchOrCreateAuthUser,
 } from './utils/railLogic';
+import { isSafeUserFirestoreSession } from './utils/firebaseAdminHelpers';
 import {
   RAIL_STATIONS,
   SEED_BOOKINGS,
@@ -103,7 +99,13 @@ import {
   detectClientDeviceType,
   getOrCreateClientDeviceId,
 } from './utils/deviceMetadata';
-import { isApkMode, isWebAdminMode } from './utils/runtimePlatform';
+import { shouldForceLogoutFromStatusCheck } from './utils/mpinShards';
+import { isApkMode, shouldShowAdminFromUrl } from './utils/runtimePlatform';
+import {
+  extractAdminAdjustmentMeta,
+  pickAuthoritativeRemoteWallet,
+  shouldAcceptRemoteWalletSnapshot,
+} from './utils/walletSync';
 
 function loadStored<T>(key: string, fallback: T): T {
   try {
@@ -120,11 +122,13 @@ export default function App() {
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('home');
   const apkMode = isApkMode();
   const [showAdminPanel, setShowAdminPanel] = useState<boolean>(() => {
-    if (isApkMode()) return false;
-    if (isWebAdminMode()) return true;
     try {
-      const params = new URLSearchParams(window.location.search);
-      return window.location.pathname === '/admin' || params.get('admin') === '1';
+      return shouldShowAdminFromUrl({
+        viteAppMode: import.meta.env.VITE_APP_MODE as string | undefined,
+        isNativePlatform: apkMode,
+        pathname: window.location.pathname,
+        search: window.location.search,
+      });
     } catch {
       return false;
     }
@@ -244,16 +248,27 @@ export default function App() {
 
   const [showNotifications, setShowNotifications] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [showQuickTopup, setShowQuickTopup] = useState(false);
-  const [quickTopupAmt, setQuickTopupAmt] = useState('500');
   const [returningMpinMode, setReturningMpinMode] = useState(false);
   const [userToken, setUserToken] = useState<string | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
-  const [firestoreStatus, setFirestoreStatus] = useState<FirestoreConnectionStatus>(
-    () => getFirestoreConnectionStatus()
-  );
   const lastCloudSyncedJsonRef = useRef<string>('');
   const lastServerSyncedJsonRef = useRef<string>('');
+  const walletSyncBaseRef = useRef<number | null>(null);
+  const lastAcceptedAdminEpochRef = useRef<number>(
+    extractAdminAdjustmentMeta(initialBoot.userData).latestAdminEpochMs
+  );
+  const lastAcceptedRemoteUpdatedMsRef = useRef<number>(0);
+  const serverSessionReadyRef = useRef<boolean>(false);
+  const cloudSessionReadyRef = useRef<boolean>(false);
+  const latestUserDataRef = useRef<UserDataSnapshot>(initialBoot.userData);
+  latestUserDataRef.current = {
+    profile,
+    bookings,
+    savedPassengers,
+    walletTransactions,
+    complaints,
+    feedbacks,
+  };
   const latestAuthSnapshotRef = useRef<{
     activeKey: string;
     mpinSet: boolean;
@@ -496,29 +511,6 @@ export default function App() {
     );
   };
 
-  const handleAddWalletMoney = (amount: number) => {
-    setProfile((prev) => ({
-      ...prev,
-      rWalletBalance: Number((prev.rWalletBalance + amount).toFixed(2)),
-    }));
-    const now = new Date();
-    setWalletTransactions((prev) => [
-      {
-        id: `wt-${Date.now()}`,
-        title: 'R-Wallet Top-up via UPI',
-        amount,
-        type: 'credit',
-        date: 'Today',
-        refId: generateTransactionId(),
-        category: 'R-Wallet Top-up',
-        timeLabel: formatTransactionTimeLabel(now),
-        remarks: 'Wallet Credited',
-        isRefund: false,
-      },
-      ...prev,
-    ]);
-  };
-
   const handleSavePassenger = (pax: SavedPassenger) => {
     setSavedPassengers((prev) => {
       const exists = prev.some((p) => p.id === pax.id);
@@ -713,7 +705,6 @@ export default function App() {
               setStationSearchQuery(q);
               handleNavigateScreen('station-search');
             }}
-            onOpenWalletTopup={() => setShowQuickTopup(true)}
             onBookAgain={handleBookAgain}
             onViewUpcomingDetails={(bk) => setHomeUpcomingTicketId(bk.id)}
           />
@@ -747,16 +738,214 @@ export default function App() {
     passengersCount: savedPassengers.length,
   };
 
+  const applyRemoteWalletState = useCallback(
+    (
+      remoteSnap: Partial<UserDataSnapshot>,
+      source: 'server' | 'cloud',
+      remoteUpdatedAt?: string | null
+    ): boolean => {
+      const remoteProfile = remoteSnap.profile;
+      if (!remoteProfile || typeof remoteProfile.rWalletBalance !== 'number') return false;
+      const remoteBalance = Number(remoteProfile.rWalletBalance.toFixed(2));
+      const remoteTx = Array.isArray(remoteSnap.walletTransactions)
+        ? remoteSnap.walletTransactions
+        : null;
+
+      const current = latestUserDataRef.current;
+      const currentSerialized = JSON.stringify(current);
+      const hasPendingLocalSync =
+        (serverSessionReadyRef.current &&
+          Boolean(userToken) &&
+          Boolean(lastServerSyncedJsonRef.current) &&
+          currentSerialized !== lastServerSyncedJsonRef.current) ||
+        (cloudSessionReadyRef.current &&
+          Boolean(firebaseUser) &&
+          Boolean(lastCloudSyncedJsonRef.current) &&
+          currentSerialized !== lastCloudSyncedJsonRef.current);
+
+      const decision = shouldAcceptRemoteWalletSnapshot({
+        currentSnapshot: current,
+        remoteSnapshot: remoteSnap,
+        remoteUpdatedAt,
+        lastAcceptedAdminEpochMs: lastAcceptedAdminEpochRef.current,
+        lastAcceptedRemoteUpdatedMs: lastAcceptedRemoteUpdatedMsRef.current,
+        hasPendingLocalSync,
+      });
+
+      if (!decision.accept) {
+        return false;
+      }
+
+      lastAcceptedAdminEpochRef.current = decision.nextAcceptedAdminEpochMs;
+      lastAcceptedRemoteUpdatedMsRef.current = decision.nextAcceptedRemoteUpdatedMs;
+
+      const balanceChanged = Math.abs(current.profile.rWalletBalance - remoteBalance) > 0.001;
+      const remoteAdminTs =
+        typeof remoteProfile.adminWalletUpdatedAt === 'string' &&
+        remoteProfile.adminWalletUpdatedAt.trim()
+          ? remoteProfile.adminWalletUpdatedAt.trim()
+          : current.profile.adminWalletUpdatedAt;
+      const adminTsChanged = remoteAdminTs !== current.profile.adminWalletUpdatedAt;
+
+      const nextProfile: UserProfile =
+        balanceChanged || adminTsChanged
+          ? {
+              ...current.profile,
+              rWalletBalance: remoteBalance,
+              ...(remoteAdminTs ? { adminWalletUpdatedAt: remoteAdminTs } : {}),
+            }
+          : current.profile;
+      const nextTx = remoteTx ?? current.walletTransactions;
+      const txChanged =
+        Boolean(remoteTx) &&
+        JSON.stringify(current.walletTransactions) !== JSON.stringify(nextTx);
+
+      const nextSnapshotJson = JSON.stringify({
+        profile: nextProfile,
+        bookings: current.bookings,
+        savedPassengers: current.savedPassengers,
+        walletTransactions: nextTx,
+        complaints: current.complaints,
+        feedbacks: current.feedbacks,
+      });
+
+      walletSyncBaseRef.current = remoteBalance;
+      if (source === 'server') {
+        lastServerSyncedJsonRef.current = nextSnapshotJson;
+      } else {
+        lastCloudSyncedJsonRef.current = nextSnapshotJson;
+      }
+
+      if (balanceChanged || adminTsChanged) {
+        setProfile(nextProfile);
+        setAuthSession((prev) => {
+          const existingUser = prev.usersByKey[activeAuthUserKey];
+          if (!existingUser || Math.abs(existingUser.rWalletBalance - remoteBalance) <= 0.001) {
+            return prev;
+          }
+          return {
+            ...prev,
+            usersByKey: {
+              ...prev.usersByKey,
+              [activeAuthUserKey]: {
+                ...existingUser,
+                rWalletBalance: remoteBalance,
+              },
+            },
+          };
+        });
+      }
+      if (txChanged && remoteTx) {
+        setWalletTransactions(remoteTx);
+      }
+      return true;
+    },
+    [activeAuthUserKey, firebaseUser, userToken]
+  );
+
+  const syncWalletFromBackend = useCallback(async () => {
+    if (showAdminPanel || !authSession.isLifetimeLoggedIn || activeAuthUserKey === PENDING_USER_KEY) {
+      return;
+    }
+
+    const serverPromise = userToken
+      ? (async (): Promise<{
+          snapshot?: Partial<UserDataSnapshot> | null;
+          updatedAt?: string | null;
+        } | null> => {
+          try {
+            const res = await fetch(apiUrl('/api/user/snapshot'), {
+              headers: { Authorization: `Bearer ${userToken}` },
+            });
+            if (!res.ok) return null;
+            const data = (await res.json()) as {
+              ok?: boolean;
+              account?: {
+                snapshot?: Partial<UserDataSnapshot> | null;
+                updatedAt?: string | null;
+              } | null;
+            };
+            if (data.ok && data.account?.snapshot) {
+              return {
+                snapshot: data.account.snapshot,
+                updatedAt: data.account.updatedAt ?? null,
+              };
+            }
+          } catch {
+            // non-fatal
+          }
+          return null;
+        })()
+      : Promise.resolve(null);
+
+    const cloudPromise =
+      firebaseUser &&
+      isSafeUserFirestoreSession({ liveAuthUser: auth.currentUser, stateUser: firebaseUser })
+        ? (async (): Promise<{
+            snapshot?: Partial<UserDataSnapshot> | null;
+            updatedAt?: string | null;
+          } | null> => {
+            try {
+              const cloudAcc = await loadUserAccountFromFirestore(firebaseUser, activeAuthUserKey);
+            if (cloudAcc?.snapshot) {
+              return {
+                snapshot: cloudAcc.snapshot,
+                updatedAt: cloudAcc.updatedAt ?? null,
+              };
+            }
+          } catch {
+            // non-fatal
+          }
+          return null;
+        })()
+      : Promise.resolve(null);
+
+    const [serverCandidate, cloudCandidate] = await Promise.all([serverPromise, cloudPromise]);
+    const winner = pickAuthoritativeRemoteWallet({
+      server: serverCandidate,
+      cloud: cloudCandidate,
+    });
+    if (winner) {
+      applyRemoteWalletState(
+        winner.snapshot as Partial<UserDataSnapshot>,
+        winner.source,
+        winner.updatedAt
+      );
+    }
+  }, [
+    showAdminPanel,
+    authSession.isLifetimeLoggedIn,
+    activeAuthUserKey,
+    userToken,
+    firebaseUser,
+    applyRemoteWalletState,
+  ]);
+
+  // Silently ensure an Anonymous Firebase Auth session for APK / Web app users (zero Gmail required)
+  useEffect(() => {
+    if (showAdminPanel) return;
+    if (auth.currentUser) return;
+    void ensureAnonymousFirebaseUser().catch(() => {
+      // Handled gracefully during MPIN login if Anonymous sign-in is disabled or offline
+    });
+  }, [showAdminPanel]);
+
   // Subscribe to Firebase Auth & hydrate saved Cloud Firestore user account on fresh browser/URL
   useEffect(() => {
-    const unsubStatus = subscribeFirestoreStatus(setFirestoreStatus);
     const unsub = onAuthStateChanged(auth, (fbUser) => {
       setFirebaseUser(fbUser);
-      if (!fbUser || !fbUser.emailVerified) return;
+      if (!fbUser) {
+        cloudSessionReadyRef.current = false;
+        return;
+      }
 
       void (async () => {
         try {
+          if (!isSafeUserFirestoreSession({ liveAuthUser: auth.currentUser, stateUser: fbUser })) {
+            return;
+          }
           const accounts = await loadAllUserAccountsFromFirestore(fbUser);
+          cloudSessionReadyRef.current = true;
           if (accounts.length === 0) return;
 
           const latest = latestAuthSnapshotRef.current;
@@ -777,22 +966,60 @@ export default function App() {
               (matched.snapshot.bookings.length > 0 ||
                 matched.snapshot.savedPassengers.length > 0));
 
-          if (!shouldHydrate) return;
+          if (!shouldHydrate) {
+            applyRemoteWalletState(matched.snapshot, 'cloud', matched.updatedAt);
+            return;
+          }
+
+          const currentSnapshot = latestUserDataRef.current;
+          const cloudDecision = shouldAcceptRemoteWalletSnapshot({
+            currentSnapshot,
+            remoteSnapshot: matched.snapshot,
+            remoteUpdatedAt: matched.updatedAt,
+            lastAcceptedAdminEpochMs: lastAcceptedAdminEpochRef.current,
+            lastAcceptedRemoteUpdatedMs: lastAcceptedRemoteUpdatedMsRef.current,
+          });
+
+          const preserveCurrentWallet =
+            currentKey !== PENDING_USER_KEY && !cloudDecision.accept;
+          if (cloudDecision.accept) {
+            lastAcceptedAdminEpochRef.current = cloudDecision.nextAcceptedAdminEpochMs;
+            lastAcceptedRemoteUpdatedMsRef.current = cloudDecision.nextAcceptedRemoteUpdatedMs;
+          }
 
           const restoredProfile: UserProfile = {
             ...matched.snapshot.profile,
             userId: matched.accountKey,
             mpinSet: Boolean(matched.mpin || matched.snapshot.profile.mpinSet),
             isGuest: false,
+            ...(preserveCurrentWallet
+              ? {
+                  rWalletBalance: currentSnapshot.profile.rWalletBalance,
+                  ...(currentSnapshot.profile.adminWalletUpdatedAt
+                    ? { adminWalletUpdatedAt: currentSnapshot.profile.adminWalletUpdatedAt }
+                    : {}),
+                }
+              : {}),
           };
+          const mergedWalletTx = preserveCurrentWallet
+            ? [
+                ...currentSnapshot.walletTransactions.filter(
+                  (t) =>
+                    t.category === 'Admin Adjustment' &&
+                    !matched.snapshot.walletTransactions.some((mt) => mt.id === t.id)
+                ),
+                ...matched.snapshot.walletTransactions,
+              ].slice(0, 300)
+            : matched.snapshot.walletTransactions;
           const hydratedSnapshot: UserDataSnapshot = {
             profile: restoredProfile,
             bookings: matched.snapshot.bookings,
             savedPassengers: matched.snapshot.savedPassengers,
-            walletTransactions: matched.snapshot.walletTransactions,
+            walletTransactions: mergedWalletTx,
             complaints: matched.snapshot.complaints,
             feedbacks: matched.snapshot.feedbacks,
           };
+          walletSyncBaseRef.current = restoredProfile.rWalletBalance;
           lastCloudSyncedJsonRef.current = JSON.stringify(hydratedSnapshot);
 
           setProfile(restoredProfile);
@@ -820,15 +1047,38 @@ export default function App() {
             }));
           }
         } catch {
-          // non-fatal; falls back cleanly to local state
+          cloudSessionReadyRef.current = true;
         }
       })();
     });
     return () => {
-      unsubStatus();
       unsub();
     };
-  }, []);
+  }, [applyRemoteWalletState]);
+
+  // Real-time Firestore listener when Firebase user is authenticated (Anonymous APK or Google)
+  useEffect(() => {
+    if (
+      showAdminPanel ||
+      !firebaseUser ||
+      !isSafeUserFirestoreSession({ liveAuthUser: auth.currentUser, stateUser: firebaseUser }) ||
+      !authSession.isLifetimeLoggedIn ||
+      activeAuthUserKey === PENDING_USER_KEY
+    ) {
+      return;
+    }
+    return subscribeUserAccountInFirestore(firebaseUser, activeAuthUserKey, (record) => {
+      if (record.snapshot) {
+        applyRemoteWalletState(record.snapshot, 'cloud', record.updatedAt);
+      }
+    });
+  }, [
+    showAdminPanel,
+    firebaseUser,
+    authSession.isLifetimeLoggedIn,
+    activeAuthUserKey,
+    applyRemoteWalletState,
+  ]);
 
   // Resume server session token after reload if user already completed lifetime MPIN login
   useEffect(() => {
@@ -855,39 +1105,77 @@ export default function App() {
           ok?: boolean;
           userToken?: string;
           serverSnapshot?: Partial<UserDataSnapshot> | null;
+          serverUpdatedAt?: string | null;
         };
         if (cancelled || !data.ok || !data.userToken) return;
-        setUserToken(data.userToken);
-        if (
-          data.serverSnapshot &&
-          data.serverSnapshot.profile &&
-          bookings.length === 0 &&
-          savedPassengers.length === 0 &&
-          ((data.serverSnapshot.bookings?.length ?? 0) > 0 ||
-            (data.serverSnapshot.savedPassengers?.length ?? 0) > 0)
-        ) {
-          const hydrated = resolveUserDataSnapshot({
-            userKey: activeAuthUserKey,
-            scopedRaw: JSON.stringify(data.serverSnapshot),
-            seedData: {
-              profile: SEED_USER_PROFILE,
-              bookings: SEED_BOOKINGS,
-              savedPassengers: SEED_SAVED_PASSENGERS,
-              walletTransactions: SEED_WALLET_TRANSACTIONS,
-              complaints: SEED_COMPLAINTS,
-              feedbacks: [],
-            },
-            fallbackName: profile.name,
-            fallbackMobile: profile.mobile,
-          });
-          lastServerSyncedJsonRef.current = JSON.stringify(hydrated);
-          setProfile(hydrated.profile);
-          setBookings(hydrated.bookings);
-          setSavedPassengers(hydrated.savedPassengers);
-          setWalletTransactions(hydrated.walletTransactions);
-          setComplaints(hydrated.complaints);
-          setFeedbacks(hydrated.feedbacks);
+
+        if (data.serverSnapshot && data.serverSnapshot.profile) {
+          const current = latestUserDataRef.current;
+          const shouldFullHydrate =
+            current.bookings.length === 0 &&
+            current.savedPassengers.length === 0 &&
+            ((data.serverSnapshot.bookings?.length ?? 0) > 0 ||
+              (data.serverSnapshot.savedPassengers?.length ?? 0) > 0);
+
+          if (shouldFullHydrate) {
+            const hydrated = resolveUserDataSnapshot({
+              userKey: activeAuthUserKey,
+              scopedRaw: JSON.stringify(data.serverSnapshot),
+              seedData: {
+                profile: SEED_USER_PROFILE,
+                bookings: SEED_BOOKINGS,
+                savedPassengers: SEED_SAVED_PASSENGERS,
+                walletTransactions: SEED_WALLET_TRANSACTIONS,
+                complaints: SEED_COMPLAINTS,
+                feedbacks: [],
+              },
+              fallbackName: profile.name,
+              fallbackMobile: profile.mobile,
+            });
+            const serverDecision = shouldAcceptRemoteWalletSnapshot({
+              currentSnapshot: current,
+              remoteSnapshot: data.serverSnapshot,
+              remoteUpdatedAt: data.serverUpdatedAt,
+              lastAcceptedAdminEpochMs: lastAcceptedAdminEpochRef.current,
+              lastAcceptedRemoteUpdatedMs: lastAcceptedRemoteUpdatedMsRef.current,
+            });
+            if (serverDecision.accept) {
+              lastAcceptedAdminEpochRef.current = serverDecision.nextAcceptedAdminEpochMs;
+              lastAcceptedRemoteUpdatedMsRef.current = serverDecision.nextAcceptedRemoteUpdatedMs;
+            } else {
+              hydrated.profile = {
+                ...hydrated.profile,
+                rWalletBalance: current.profile.rWalletBalance,
+                ...(current.profile.adminWalletUpdatedAt
+                  ? { adminWalletUpdatedAt: current.profile.adminWalletUpdatedAt }
+                  : {}),
+              };
+              hydrated.walletTransactions = [
+                ...current.walletTransactions.filter(
+                  (t) =>
+                    t.category === 'Admin Adjustment' &&
+                    !hydrated.walletTransactions.some((ht) => ht.id === t.id)
+                ),
+                ...hydrated.walletTransactions,
+              ].slice(0, 300);
+            }
+            walletSyncBaseRef.current = hydrated.profile.rWalletBalance;
+            lastServerSyncedJsonRef.current = JSON.stringify(hydrated);
+            setProfile(hydrated.profile);
+            setBookings(hydrated.bookings);
+            setSavedPassengers(hydrated.savedPassengers);
+            setWalletTransactions(hydrated.walletTransactions);
+            setComplaints(hydrated.complaints);
+            setFeedbacks(hydrated.feedbacks);
+          } else {
+            applyRemoteWalletState(data.serverSnapshot, 'server', data.serverUpdatedAt);
+          }
+        } else {
+          walletSyncBaseRef.current = latestUserDataRef.current.profile.rWalletBalance;
         }
+
+        serverSessionReadyRef.current = true;
+        setUserToken(data.userToken);
       } catch {
         // non-fatal
       }
@@ -904,58 +1192,101 @@ export default function App() {
     activeAuthUserKey,
     profile.name,
     profile.mobile,
-    bookings.length,
-    savedPassengers.length,
+    applyRemoteWalletState,
   ]);
 
-  // Verify active user's MPIN is not missing/blocked/expired on server or Firebase Firestore
+  // Verify active user's MPIN & keep R-Wallet synced automatically in real time
   useEffect(() => {
-    if (showAdminPanel) return;
+    if (showAdminPanel || !authSession.isLifetimeLoggedIn) return;
     const boundMpin = authSession.usersByKey[activeAuthUserKey]?.mpin;
     if (!boundMpin || !/^[A-Za-z0-9]{6}$/.test(boundMpin)) return;
 
     let cancelled = false;
     const verifyStatus = async () => {
       try {
-        const res = await fetch(apiUrl('/api/mpin/check-status'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mpin: boundMpin }),
-        });
-        const data = (await res.json()) as {
-          allowed?: boolean;
-          status?: 'Active' | 'Used' | 'Blocked' | 'Expired' | 'Missing';
-        };
+        let serverAllowed = false;
+        let serverStatus: 'Allowed' | 'Blocked' | 'Expired' | 'Missing' | 'Unavailable' =
+          'Unavailable';
+        let serverClearedAllAt: string | null = null;
+
+        try {
+          const res = await fetch(apiUrl('/api/mpin/check-status'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mpin: boundMpin }),
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const data = (await res.json()) as {
+              allowed?: boolean;
+              status?: 'Active' | 'Used' | 'Blocked' | 'Expired' | 'Missing';
+              clearedAllAt?: string | null;
+            };
+            if (typeof data.clearedAllAt === 'string' && data.clearedAllAt.trim()) {
+              serverClearedAllAt = data.clearedAllAt.trim();
+            }
+            if (data.allowed) {
+              serverAllowed = true;
+              serverStatus = 'Allowed';
+            } else if (
+              data.status === 'Blocked' ||
+              data.status === 'Expired' ||
+              data.status === 'Missing'
+            ) {
+              serverStatus = data.status;
+            }
+          }
+        } catch {
+          serverStatus = 'Unavailable';
+        }
         if (cancelled) return;
 
-        let effectiveStatus: 'Allowed' | 'Blocked' | 'Expired' | 'Missing' = 'Allowed';
-        if (data.allowed) {
-          effectiveStatus = 'Allowed';
-        } else if (data.status === 'Blocked' || data.status === 'Expired') {
-          effectiveStatus = data.status;
-        } else if (data.status === 'Missing') {
-          if (firebaseUser && firebaseUser.emailVerified) {
-            const cloudStatus = await checkMpinStatusInFirestore(boundMpin);
-            if (cloudStatus === 'Blocked' || cloudStatus === 'Expired' || cloudStatus === 'Missing') {
-              effectiveStatus = cloudStatus;
-            }
+        let cloudStatus: 'Active' | 'Used' | 'Blocked' | 'Expired' | 'Missing' | 'Skip' = 'Skip';
+        let cloudClearedAllAt: string | null = null;
+        const activeFbUser = firebaseUser || auth.currentUser;
+        if (activeFbUser) {
+          const cloudRes = await checkMpinStatusInFirestore(boundMpin);
+          cloudStatus = cloudRes.status;
+          cloudClearedAllAt = cloudRes.clearedAllAt;
+        }
+        if (cancelled) return;
+
+        let lastVerifiedAtMs = 0;
+        const verifiedStorageKey = `railone_mpin_verified_at_${activeAuthUserKey}`;
+        try {
+          const rawTs = localStorage.getItem(verifiedStorageKey);
+          const parsedTs = rawTs ? Number.parseInt(rawTs, 10) : Number.NaN;
+          if (Number.isFinite(parsedTs) && parsedTs > 0) {
+            lastVerifiedAtMs = parsedTs;
           } else {
-            effectiveStatus = 'Missing';
+            lastVerifiedAtMs = Date.now();
+            localStorage.setItem(verifiedStorageKey, String(lastVerifiedAtMs));
           }
+        } catch {
+          lastVerifiedAtMs = 0;
         }
 
-        if (
-          !cancelled &&
-          (effectiveStatus === 'Blocked' ||
-            effectiveStatus === 'Expired' ||
-            effectiveStatus === 'Missing')
-        ) {
+        const cloudClearedMs = cloudClearedAllAt ? Date.parse(cloudClearedAllAt) : Number.NaN;
+        const serverClearedMs = serverClearedAllAt ? Date.parse(serverClearedAllAt) : Number.NaN;
+        const explicitlyClearedInCloud =
+          lastVerifiedAtMs > 0 &&
+          ((Number.isFinite(cloudClearedMs) && cloudClearedMs > lastVerifiedAtMs) ||
+            (Number.isFinite(serverClearedMs) && serverClearedMs > lastVerifiedAtMs));
+
+        const decision = shouldForceLogoutFromStatusCheck({
+          serverStatus: serverAllowed ? 'Allowed' : serverStatus,
+          cloudStatus,
+          explicitlyClearedInCloud,
+        });
+
+        if (!cancelled && decision !== 'allow') {
+          serverSessionReadyRef.current = false;
           setUserToken(null);
           setAuthSession((prev) => {
             const next = prev.isLifetimeLoggedIn
-              ? logoutToMpinScreen(prev, profile.rWalletBalance)
+              ? logoutToMpinScreen(prev, latestUserDataRef.current.profile.rWalletBalance)
               : prev;
-            if (effectiveStatus === 'Missing' && next.usersByKey[activeAuthUserKey]) {
+            if (decision === 'logout-cleared' && next.usersByKey[activeAuthUserKey]) {
               return {
                 ...next,
                 usersByKey: {
@@ -969,9 +1300,11 @@ export default function App() {
             }
             return next;
           });
-          if (effectiveStatus === 'Missing') {
+          if (decision === 'logout-cleared') {
             setProfile((prev) => (prev.mpinSet ? { ...prev, mpinSet: false } : prev));
           }
+        } else if (!cancelled && decision === 'allow') {
+          void syncWalletFromBackend();
         }
       } catch {
         // ignore transient network glitches
@@ -979,13 +1312,29 @@ export default function App() {
     };
 
     void verifyStatus();
-    const onFocus = () => {
+    const onFocusOrShow = () => {
       void verifyStatus();
     };
-    window.addEventListener('focus', onFocus);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void verifyStatus();
+      }
+    };
+    const pollInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncWalletFromBackend();
+      }
+    }, 4000);
+
+    window.addEventListener('focus', onFocusOrShow);
+    window.addEventListener('pageshow', onFocusOrShow);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       cancelled = true;
-      window.removeEventListener('focus', onFocus);
+      window.clearInterval(pollInterval);
+      window.removeEventListener('focus', onFocusOrShow);
+      window.removeEventListener('pageshow', onFocusOrShow);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [
     firebaseUser,
@@ -993,8 +1342,15 @@ export default function App() {
     showAdminPanel,
     activeAuthUserKey,
     authSession.usersByKey,
-    profile.rWalletBalance,
+    syncWalletFromBackend,
   ]);
+
+  // Sync wallet immediately when switching main app tabs
+  useEffect(() => {
+    if (!showAdminPanel && authSession.isLifetimeLoggedIn) {
+      void syncWalletFromBackend();
+    }
+  }, [activeTab, showAdminPanel, authSession.isLifetimeLoggedIn, syncWalletFromBackend]);
 
   // Persist user profile, wallet balance, bookings & saved passengers to server DB and optional Firebase Firestore
   useEffect(() => {
@@ -1013,9 +1369,13 @@ export default function App() {
     const serialized = JSON.stringify(snapshot);
     const boundMpin = authSession.usersByKey[activeAuthUserKey]?.mpin ?? '';
 
-    const needsServerSync = Boolean(userToken) && serialized !== lastServerSyncedJsonRef.current;
+    const needsServerSync =
+      serverSessionReadyRef.current &&
+      Boolean(userToken) &&
+      serialized !== lastServerSyncedJsonRef.current;
     const needsCloudSync =
-      Boolean(firebaseUser && firebaseUser.emailVerified) &&
+      cloudSessionReadyRef.current &&
+      Boolean(firebaseUser) &&
       serialized !== lastCloudSyncedJsonRef.current;
 
     if (!needsServerSync && !needsCloudSync) return;
@@ -1031,21 +1391,64 @@ export default function App() {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${userToken}`,
               },
-              body: JSON.stringify({ mpin: boundMpin, snapshot }),
+              body: JSON.stringify({
+                mpin: boundMpin,
+                baseWalletBalance: walletSyncBaseRef.current,
+                snapshot,
+              }),
             });
             if (res.ok) {
-              lastServerSyncedJsonRef.current = serialized;
+              const resData = (await res.json()) as {
+                ok?: boolean;
+                updatedAt?: string | null;
+                snapshot?: Partial<UserDataSnapshot> | null;
+              };
+              if (resData.snapshot && resData.snapshot.profile) {
+                const applied = applyRemoteWalletState(
+                  resData.snapshot,
+                  'server',
+                  resData.updatedAt
+                );
+                if (!applied) {
+                  lastServerSyncedJsonRef.current = serialized;
+                }
+              } else {
+                walletSyncBaseRef.current = snapshot.profile.rWalletBalance;
+                lastServerSyncedJsonRef.current = serialized;
+              }
             }
           } catch {
             // local copy preserved
           }
         })();
       }
-      if (needsCloudSync && firebaseUser && firebaseUser.emailVerified) {
+      if (
+        needsCloudSync &&
+        firebaseUser &&
+        isSafeUserFirestoreSession({ liveAuthUser: auth.currentUser, stateUser: firebaseUser })
+      ) {
         void (async () => {
           try {
-            await saveUserAccountToFirestore(firebaseUser, activeAuthUserKey, boundMpin, snapshot);
-            lastCloudSyncedJsonRef.current = serialized;
+            const savedCloud = await saveUserAccountToFirestore(
+              firebaseUser,
+              activeAuthUserKey,
+              boundMpin,
+              snapshot,
+              walletSyncBaseRef.current
+            );
+            if (
+              Math.abs(savedCloud.profile.rWalletBalance - snapshot.profile.rWalletBalance) >
+                0.001 ||
+              savedCloud.walletTransactions.length !== snapshot.walletTransactions.length
+            ) {
+              const applied = applyRemoteWalletState(savedCloud, 'cloud');
+              if (!applied) {
+                lastCloudSyncedJsonRef.current = serialized;
+              }
+            } else {
+              walletSyncBaseRef.current = savedCloud.profile.rWalletBalance;
+              lastCloudSyncedJsonRef.current = serialized;
+            }
           } catch {
             // structured error logged by handleFirestoreError; local copy preserved
           }
@@ -1066,6 +1469,7 @@ export default function App() {
     walletTransactions,
     complaints,
     feedbacks,
+    applyRemoteWalletState,
   ]);
 
   if (!apkMode && showAdminPanel) {
@@ -1091,32 +1495,9 @@ export default function App() {
         userName={profile.name}
         hasRegisteredMpin={hasRegisteredMpin}
         requiresUserSetup={requiresUserSetup}
-        firebaseUser={firebaseUser}
-        onGoogleSignIn={async () => {
-          const user = await signInWithGoogle();
-          setFirebaseUser(user);
-        }}
-        onGoogleSignOut={async () => {
-          await signOutFirebase();
-          setFirebaseUser(null);
-        }}
         onUseExistingMpin={() => {
           setReturningMpinMode(true);
         }}
-        onOpenAdminPanel={
-          apkMode
-            ? undefined
-            : () => {
-                setShowAdminPanel(true);
-                try {
-                  if (window.location.pathname !== '/admin') {
-                    window.history.replaceState({}, '', '/admin');
-                  }
-                } catch {
-                  // ignore history errors
-                }
-              }
-        }
         onSubmitMpin={async (enteredMpin) => {
           const cleanMpin = enteredMpin.trim();
           const localCheck = submitMpinLogin({
@@ -1152,10 +1533,22 @@ export default function App() {
           let verifiedUserToken: string | null = null;
           let verifiedInCloud = false;
 
-          if (firebaseUser && firebaseUser.emailVerified) {
+          let activeFbUser = firebaseUser || auth.currentUser;
+          let anonAuthError: string | null = null;
+          if (!activeFbUser) {
+            try {
+              activeFbUser = await ensureAnonymousFirebaseUser();
+            } catch (err) {
+              anonAuthError = err instanceof Error ? err.message : String(err);
+            }
+          }
+
+          let cloudFallbackError: string | null = null;
+
+          if (activeFbUser) {
             try {
               const cloudRes = await verifyAndClaimMpinInFirestore({
-                user: firebaseUser,
+                user: activeFbUser,
                 enteredMpin: cleanMpin,
                 userName: effectiveUserName,
                 userMobile: effectiveUserMobile,
@@ -1167,17 +1560,16 @@ export default function App() {
                 verifiedInCloud = true;
                 serverSnapshot = cloudRes.serverSnapshot ?? null;
                 resolvedAccount = cloudRes.resolvedAccount ?? null;
-              } else if (
-                cloudRes.error &&
-                !cloudRes.error.toLowerCase().includes('invalid or unregistered mpin')
-              ) {
+              } else if (cloudRes.authoritativeDeny && cloudRes.error) {
                 return {
                   ok: false,
                   error: cloudRes.error,
                 };
+              } else if (cloudRes.error) {
+                cloudFallbackError = cloudRes.error;
               }
             } catch {
-              // fall back cleanly to Admin server verification below
+              // fall back cleanly to Admin server verification below if reachable
             }
           }
 
@@ -1195,6 +1587,16 @@ export default function App() {
                   deviceType,
                 }),
               });
+              const ct = res.headers.get('content-type') || '';
+              if (!ct.includes('application/json')) {
+                return {
+                  ok: false,
+                  error:
+                    cloudFallbackError ||
+                    anonAuthError ||
+                    'Unable to verify MPIN with Firebase. Ensure Anonymous sign-in is enabled in Firebase Console.',
+                };
+              }
               const data = (await res.json()) as {
                 ok?: boolean;
                 error?: string | null;
@@ -1208,15 +1610,9 @@ export default function App() {
                 serverSnapshot?: Partial<UserDataSnapshot> | null;
               };
               if (!res.ok || !data.ok) {
-                const rawErr = data.error || 'Invalid or unauthorized MPIN.';
-                const cloudHint =
-                  !firebaseUser?.emailVerified &&
-                  rawErr.toLowerCase().includes('invalid or unregistered mpin')
-                    ? ' If this MPIN was created on the Firebase Web Admin Panel, tap "Connect Firebase" above first.'
-                    : '';
                 return {
                   ok: false,
-                  error: `${rawErr}${cloudHint}`,
+                  error: data.error || cloudFallbackError || 'Invalid or unauthorized MPIN.',
                 };
               }
               verifiedUserToken = data.userToken ?? null;
@@ -1231,9 +1627,10 @@ export default function App() {
             } catch {
               return {
                 ok: false,
-                error: !firebaseUser?.emailVerified
-                  ? 'Unable to reach server. Tap "Connect Firebase" above to verify Admin-issued MPINs directly via Firebase.'
-                  : 'Unable to verify MPIN with server. Please try again.',
+                error:
+                  cloudFallbackError ||
+                  anonAuthError ||
+                  'Unable to verify MPIN. Check your internet connection and ensure Firebase Anonymous sign-in is enabled.',
               };
             }
           }
@@ -1356,6 +1753,43 @@ export default function App() {
             nextWalletTx = hydratedLocal.walletTransactions;
             nextComplaints = hydratedLocal.complaints;
             nextFeedbacks = hydratedLocal.feedbacks;
+            if (serverSnapshot?.profile && typeof serverSnapshot.profile.rWalletBalance === 'number') {
+              nextProfile = {
+                ...nextProfile,
+                rWalletBalance: serverSnapshot.profile.rWalletBalance,
+              };
+              if (Array.isArray(serverSnapshot.walletTransactions)) {
+                nextWalletTx = serverSnapshot.walletTransactions;
+              }
+              nextSessionToSave = {
+                ...nextSessionToSave,
+                usersByKey: {
+                  ...nextSessionToSave.usersByKey,
+                  [finalUserKey]: {
+                    ...nextSessionToSave.usersByKey[finalUserKey],
+                    rWalletBalance: nextProfile.rWalletBalance,
+                  },
+                },
+              };
+            }
+          } else if (serverSnapshot?.profile && typeof serverSnapshot.profile.rWalletBalance === 'number') {
+            nextProfile = {
+              ...nextProfile,
+              rWalletBalance: serverSnapshot.profile.rWalletBalance,
+            };
+            if (Array.isArray(serverSnapshot.walletTransactions)) {
+              nextWalletTx = serverSnapshot.walletTransactions;
+            }
+            nextSessionToSave = {
+              ...nextSessionToSave,
+              usersByKey: {
+                ...nextSessionToSave.usersByKey,
+                [finalUserKey]: {
+                  ...nextSessionToSave.usersByKey[finalUserKey],
+                  rWalletBalance: nextProfile.rWalletBalance,
+                },
+              },
+            };
           }
 
           const finalSnapshot: UserDataSnapshot = {
@@ -1367,6 +1801,11 @@ export default function App() {
             feedbacks: nextFeedbacks,
           };
 
+          lastAcceptedAdminEpochRef.current = Math.max(
+            lastAcceptedAdminEpochRef.current,
+            extractAdminAdjustmentMeta(finalSnapshot).latestAdminEpochMs
+          );
+          walletSyncBaseRef.current = finalSnapshot.profile.rWalletBalance;
           if (verifiedUserToken) {
             try {
               const saveRes = await fetch(apiUrl('/api/user/snapshot'), {
@@ -1375,9 +1814,41 @@ export default function App() {
                   'Content-Type': 'application/json',
                   Authorization: `Bearer ${verifiedUserToken}`,
                 },
-                body: JSON.stringify({ mpin: cleanMpin, snapshot: finalSnapshot }),
+                body: JSON.stringify({
+                  mpin: cleanMpin,
+                  baseWalletBalance: finalSnapshot.profile.rWalletBalance,
+                  snapshot: finalSnapshot,
+                }),
               });
               if (saveRes.ok) {
+                const saveData = (await saveRes.json()) as {
+                  updatedAt?: string | null;
+                  snapshot?: Partial<UserDataSnapshot> | null;
+                };
+                if (saveData.snapshot?.profile) {
+                  const saveDecision = shouldAcceptRemoteWalletSnapshot({
+                    currentSnapshot: finalSnapshot,
+                    remoteSnapshot: saveData.snapshot,
+                    remoteUpdatedAt: saveData.updatedAt,
+                    lastAcceptedAdminEpochMs: lastAcceptedAdminEpochRef.current,
+                  });
+                  if (saveDecision.accept) {
+                    lastAcceptedAdminEpochRef.current = saveDecision.nextAcceptedAdminEpochMs;
+                    finalSnapshot.profile = {
+                      ...finalSnapshot.profile,
+                      rWalletBalance: saveData.snapshot.profile.rWalletBalance,
+                      ...(saveData.snapshot.profile.adminWalletUpdatedAt
+                        ? { adminWalletUpdatedAt: saveData.snapshot.profile.adminWalletUpdatedAt }
+                        : {}),
+                    };
+                    if (Array.isArray(saveData.snapshot.walletTransactions)) {
+                      finalSnapshot.walletTransactions = saveData.snapshot.walletTransactions;
+                      nextWalletTx = saveData.snapshot.walletTransactions;
+                    }
+                    nextProfile = finalSnapshot.profile;
+                    walletSyncBaseRef.current = nextProfile.rWalletBalance;
+                  }
+                }
                 lastServerSyncedJsonRef.current = JSON.stringify(finalSnapshot);
               }
             } catch {
@@ -1385,20 +1856,41 @@ export default function App() {
             }
           }
 
-          if (firebaseUser && firebaseUser.emailVerified) {
+          if (activeFbUser) {
             try {
-              await saveUserAccountToFirestore(
-                firebaseUser,
+              const savedCloud = await saveUserAccountToFirestore(
+                activeFbUser,
                 finalUserKey,
                 cleanMpin,
-                finalSnapshot
+                finalSnapshot,
+                walletSyncBaseRef.current
               );
+              const cloudSaveDecision = shouldAcceptRemoteWalletSnapshot({
+                currentSnapshot: finalSnapshot,
+                remoteSnapshot: savedCloud,
+                lastAcceptedAdminEpochMs: lastAcceptedAdminEpochRef.current,
+              });
+              if (cloudSaveDecision.accept) {
+                lastAcceptedAdminEpochRef.current = cloudSaveDecision.nextAcceptedAdminEpochMs;
+                finalSnapshot.profile = savedCloud.profile;
+                finalSnapshot.walletTransactions = savedCloud.walletTransactions;
+                nextProfile = savedCloud.profile;
+                nextWalletTx = savedCloud.walletTransactions;
+                walletSyncBaseRef.current = savedCloud.profile.rWalletBalance;
+              }
               lastCloudSyncedJsonRef.current = JSON.stringify(finalSnapshot);
             } catch {
               // background sync effect will retry
             }
           }
 
+          try {
+            localStorage.setItem(`railone_mpin_verified_at_${finalUserKey}`, String(Date.now()));
+          } catch {
+            // ignore storage errors
+          }
+          serverSessionReadyRef.current = true;
+          cloudSessionReadyRef.current = true;
           setUserToken(verifiedUserToken);
           setReturningMpinMode(false);
           setAuthSession(nextSessionToSave);
@@ -1490,6 +1982,10 @@ export default function App() {
           };
 
           lastCloudSyncedJsonRef.current = '';
+          lastServerSyncedJsonRef.current = '';
+          lastAcceptedAdminEpochRef.current = extractAdminAdjustmentMeta(nextData).latestAdminEpochMs;
+          lastAcceptedRemoteUpdatedMsRef.current = 0;
+          walletSyncBaseRef.current = syncedProfile.rWalletBalance;
           setAuthSession(switched.nextSession);
           setProfile(syncedProfile);
           setBookings(nextData.bookings);
@@ -1538,7 +2034,7 @@ export default function App() {
             savedPassengers={savedPassengers}
             walletTransactions={walletTransactions}
             onUpdateProfile={setProfile}
-            onAddWalletMoney={handleAddWalletMoney}
+            onRefreshWallet={syncWalletFromBackend}
             onSavePassenger={handleSavePassenger}
             onDeletePassenger={handleDeletePassenger}
             onOpenAuthModal={() => setShowAuthModal(true)}
@@ -1676,36 +2172,11 @@ export default function App() {
             <MenuView
               profile={profile}
               language={language}
-              firebaseUser={firebaseUser}
-              firestoreStatus={firestoreStatus}
-              onConnectFirebase={async () => {
-                const user = await signInWithGoogle();
-                setFirebaseUser(user);
-              }}
-              onDisconnectFirebase={async () => {
-                await signOutFirebase();
-                setFirebaseUser(null);
-              }}
               onChangeLanguage={setLanguage}
               onNavigate={handleNavigateScreen}
               onOpenAuthModal={() => setShowAuthModal(true)}
-              onOpenAdminPanel={
-                apkMode
-                  ? undefined
-                  : () => {
-                      setShowAdminPanel(true);
-                      try {
-                        if (window.location.pathname !== '/admin') {
-                          window.history.replaceState({}, '', '/admin');
-                        }
-                      } catch {
-                        // ignore history errors
-                      }
-                    }
-              }
               onLogout={() => {
                 setShowNotifications(false);
-                setShowQuickTopup(false);
                 setShowAuthModal(false);
                 setReturningMpinMode(false);
                 setUserToken(null);
@@ -1713,7 +2184,6 @@ export default function App() {
                 setActiveTab('home');
                 setActiveScreen('home');
               }}
-              onAddWalletMoney={handleAddWalletMoney}
               onClose={() => handleSelectTab('home')}
             />
           )}
@@ -1760,76 +2230,6 @@ export default function App() {
                 </p>
               </div>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Quick R-Wallet Top-Up Modal */}
-      {showQuickTopup && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Add Money to R-Wallet"
-          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <div className="bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-base font-bold text-slate-900">
-                Add Money to R-Wallet
-              </h2>
-              <button
-                type="button"
-                onClick={() => setShowQuickTopup(false)}
-                aria-label="Close wallet topup"
-                className="h-8 w-8 rounded-lg hover:bg-slate-100 flex items-center justify-center"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="text-xs text-slate-500">
-              Current Balance:{' '}
-              <span className="font-mono-num font-bold text-slate-900">
-                ₹ {profile.rWalletBalance.toFixed(2)}
-              </span>
-            </p>
-            <div className="grid grid-cols-3 gap-2">
-              {['200', '500', '1000'].map((amt) => (
-                <button
-                  key={amt}
-                  type="button"
-                  onClick={() => setQuickTopupAmt(amt)}
-                  className={`min-h-[40px] rounded-xl border text-xs font-bold ${
-                    quickTopupAmt === amt
-                      ? 'border-[#0B63E5] bg-[#EAF4FF] text-[#0B63E5]'
-                      : 'border-slate-200 text-slate-700'
-                  }`}
-                >
-                  + ₹{amt}
-                </button>
-              ))}
-            </div>
-            <input
-              type="number"
-              min={50}
-              max={10000}
-              value={quickTopupAmt}
-              onChange={(e) => setQuickTopupAmt(e.target.value)}
-              aria-label="R-Wallet top-up amount"
-              className="w-full min-h-[44px] rounded-xl border border-slate-200 px-3 font-mono-num text-sm font-bold"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                const v = Number(quickTopupAmt);
-                if (!Number.isNaN(v) && v > 0) {
-                  handleAddWalletMoney(v);
-                  setShowQuickTopup(false);
-                }
-              }}
-              className="w-full min-h-[46px] rounded-xl bg-[#0B63E5] text-white text-sm font-bold hover:bg-[#0952C2]"
-            >
-              Recharge ₹ {Number(quickTopupAmt) || 0}
-            </button>
           </div>
         </div>
       )}
